@@ -228,7 +228,7 @@ fn configure_windows_private_profile(adapter_name: &str) {
                     loop {
                         let mut arr = [None];
                         let mut fetched = 0u32;
-                        networks.Next(&mut arr, &mut fetched)?;
+                        networks.Next(&mut arr, Some(&mut fetched))?;
                         if fetched == 0 {
                             break;
                         }
