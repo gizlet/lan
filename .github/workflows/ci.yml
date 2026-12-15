@@ -205,7 +205,7 @@ jobs:
       !cancelled() && needs.web.result == 'success' && (
         needs.start.outputs.run == 'true'
         || (needs.start.result == 'skipped' && github.event_name != 'issue_comment'))
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 35
     permissions:
       contents: read
