@@ -1,0 +1,322 @@
+name: CI
+
+# Command-gated CI. Pull requests run it from a comment with a `/ci` line,
+# posted by gizlet-bot when the pull request is opened or updated, or by a
+# writer to run it again. It reports the required `CI` check on the
+# pull-request head. Comment events run this file from main, so a pull request
+# cannot rewrite its own check. Do not add a pull_request trigger.
+
+on:
+  issue_comment:
+    types: [created]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pull_request_number:
+        description: Pull request number. Leave empty on main to build and test main.
+        required: false
+        default: ''
+        type: string
+      head_sha:
+        description: Expected pull-request head; a moved head is skipped.
+        required: false
+        default: ''
+        type: string
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  start:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.pull_request_number != '')
+      || (github.event_name == 'issue_comment' && github.event.issue.pull_request
+          && contains(github.event.comment.body, '/ci'))
+    permissions:
+      checks: write
+      contents: read
+      pull-requests: write
+    uses: gizlet/.github/.github/workflows/pr-check-start.yml@latest
+    with:
+      check-name: CI
+      command: /ci
+      pull_request_number: ${{ inputs.pull_request_number }}
+      head_sha: ${{ inputs.head_sha }}
+
+  web:
+    name: Web dashboard
+    needs: start
+    if: >-
+      !cancelled() && (
+        needs.start.outputs.run == 'true'
+        || (needs.start.result == 'skipped' && github.event_name != 'issue_comment'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    concurrency:
+      group: ci-web-${{ needs.start.outputs.number || github.ref }}
+      cancel-in-progress: ${{ needs.start.outputs.number != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.start.outputs.head_sha || github.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install, typecheck, and build
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm build
+          test -f dist/index.html
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-dist
+          path: web/dist/index.html
+          if-no-files-found: error
+          retention-days: 3
+
+  linux-x64:
+    name: Linux x86_64
+    needs: [start, web]
+    if: >-
+      !cancelled() && needs.web.result == 'success' && (
+        needs.start.outputs.run == 'true'
+        || (needs.start.result == 'skipped' && github.event_name != 'issue_comment'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.start.outputs.head_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: web/dist
+      - name: Ensure Rust toolchain
+        run: |
+          rustup component add rustfmt clippy
+          rustc --version
+          cargo --version
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-linux-x64-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-linux-x64-
+      - name: Format and lint
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --no-default-features -p gizlet-lan --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Build release binary
+        run: |
+          cargo build --release --locked -p gizlet-lan
+          mkdir -p dist
+          cp target/release/gizlet-lan dist/gizlet-lan-linux-x86_64
+          ./dist/gizlet-lan-linux-x86_64 --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gizlet-lan-linux-x86_64
+          path: dist/gizlet-lan-linux-x86_64
+          if-no-files-found: error
+          retention-days: 3
+
+  linux-arm64:
+    name: Linux aarch64 (handheld + server)
+    needs: [start, web]
+    if: >-
+      !cancelled() && needs.web.result == 'success' && (
+        needs.start.outputs.run == 'true'
+        || (needs.start.result == 'skipped' && github.event_name != 'issue_comment'))
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.start.outputs.head_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: web/dist
+      - name: Ensure Rust toolchain
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustc --version
+          cargo --version
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-linux-arm64-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-linux-arm64-
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Build handheld minimal and full server binaries
+        run: |
+          mkdir -p dist
+          cargo build --release --locked --no-default-features -p gizlet-lan
+          cp target/release/gizlet-lan dist/gizlet-lan-linux-aarch64
+          cargo build --release --locked -p gizlet-lan
+          cp target/release/gizlet-lan dist/gizlet-lan-linux-aarch64-server
+          ./dist/gizlet-lan-linux-aarch64 --version
+          ./dist/gizlet-lan-linux-aarch64-server --version
+          file dist/gizlet-lan-linux-aarch64 dist/gizlet-lan-linux-aarch64-server
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gizlet-lan-linux-aarch64
+          path: |
+            dist/gizlet-lan-linux-aarch64
+            dist/gizlet-lan-linux-aarch64-server
+          if-no-files-found: error
+          retention-days: 3
+
+  macos:
+    name: macOS universal (arm64 + x86_64)
+    needs: [start, web]
+    if: >-
+      !cancelled() && needs.web.result == 'success' && (
+        needs.start.outputs.run == 'true'
+        || (needs.start.result == 'skipped' && github.event_name != 'issue_comment'))
+    runs-on: macos-15
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.start.outputs.head_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: web/dist
+      - name: Add Apple targets
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          rustc --version
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-macos-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-macos-
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Build universal release binary
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin -p gizlet-lan
+          cargo build --release --locked --target x86_64-apple-darwin -p gizlet-lan
+          mkdir -p dist
+          cp target/aarch64-apple-darwin/release/gizlet-lan dist/gizlet-lan-darwin-arm64
+          cp target/x86_64-apple-darwin/release/gizlet-lan dist/gizlet-lan-darwin-x86_64
+          lipo -create dist/gizlet-lan-darwin-arm64 dist/gizlet-lan-darwin-x86_64 -output dist/gizlet-lan-macos
+          archs=$(lipo -archs dist/gizlet-lan-macos)
+          echo "universal archs: $archs"
+          [[ "$archs" == *"arm64"* && "$archs" == *"x86_64"* ]]
+          ./dist/gizlet-lan-macos --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gizlet-lan-macos
+          path: |
+            dist/gizlet-lan-darwin-arm64
+            dist/gizlet-lan-darwin-x86_64
+            dist/gizlet-lan-macos
+          if-no-files-found: error
+          retention-days: 3
+
+  windows:
+    name: Windows x64
+    needs: [start, web]
+    if: >-
+      !cancelled() && needs.web.result == 'success' && (
+        needs.start.outputs.run == 'true'
+        || (needs.start.result == 'skipped' && github.event_name != 'issue_comment'))
+    runs-on: windows-2025
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.start.outputs.head_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: web/dist
+      - name: Show Rust toolchain
+        run: |
+          rustc --version
+          cargo --version
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-windows-x64-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-windows-x64-
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Build release binary
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p gizlet-lan
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\gizlet-lan.exe dist\gizlet-lan-windows-x64.exe
+          & .\dist\gizlet-lan-windows-x64.exe --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gizlet-lan-windows-x64
+          path: dist/gizlet-lan-windows-x64.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  finish:
+    needs: [start, web, linux-x64, linux-arm64, macos, windows]
+    if: always() && needs.start.outputs.run == 'true'
+    permissions:
+      checks: write
+      contents: read
+      pull-requests: write
+    uses: gizlet/.github/.github/workflows/pr-check-finish.yml@latest
+    with:
+      check_run_id: ${{ needs.start.outputs.check_run_id }}
+      comment_id: ${{ needs.start.outputs.comment_id }}
+      result: ${{ (needs.web.result == 'success' && needs.linux-x64.result == 'success' && needs.linux-arm64.result == 'success' && needs.macos.result == 'success' && needs.windows.result == 'success') && 'success' || 'failure' }}

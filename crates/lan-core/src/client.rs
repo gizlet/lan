@@ -1,0 +1,708 @@
+//! Star-topology Client runtime: single O(1) direct Iroh connection (`RelayMode::Disabled`),
+//! zero-fragmentation MTU 1150 TUN, built-in shared-gateway TCP 22/80 ingress filter,
+//! macOS broadcast->unicast rewrite, discovery reflector, and exponential-backoff auto-reconnect.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use iroh::endpoint::{Connection, QuicTransportConfig, presets};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tracing::{debug, info, warn};
+
+use crate::api::GizletApi;
+use crate::discovery::{DiscoveryReflector, is_global_v6, is_public_v4};
+use crate::ipv4::{
+    is_discovery_multicast, is_lan_broadcast, parse_ipv4, rewrite_dst_ipv4,
+    should_drop_shared_ingress, transport_ports,
+};
+use crate::protocol::{
+    ALPN, ClientMsg, GW_IPV4, LAN_MTU, PeerInfo, ServerMsg, read_frame, sanitize_hostname,
+    valid_lan_key, write_frame,
+};
+use crate::tun::{TunConfig, TunDevice};
+
+const RECONNECT_BACKOFF_SECS: [u64; 4] = [2, 5, 15, 30];
+
+#[derive(Debug, Error)]
+pub enum ClientError {
+    #[error("iroh error: {0}")]
+    Iroh(String),
+    #[error("api error: {0}")]
+    Api(#[from] crate::api::ApiError),
+    #[error("tun error: {0}")]
+    Tun(#[from] std::io::Error),
+    #[error("not connected")]
+    NotConnected,
+    #[error("ping timed out")]
+    PingTimeout,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClientControlPlane {
+    pub api: GizletApi,
+    pub token: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DirectDialTarget {
+    pub addr: EndpointAddr,
+    pub ticket: String,
+    pub gateway_name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClientConfig {
+    pub gateway_id: String,
+    pub hostname: String,
+    pub lan_key: Option<String>,
+    pub wintun_path: Option<PathBuf>,
+    pub control_plane: Option<ClientControlPlane>,
+    pub direct_override: Option<DirectDialTarget>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClientSnapshot {
+    /// `"connecting" | "connected" | "reconnecting" | "kicked" | "disconnected"`
+    pub state: String,
+    pub gateway_id: String,
+    pub gateway_name: String,
+    pub ipv4: String,
+    pub gw_ipv4: String,
+    pub mtu: u16,
+    pub shared: bool,
+    pub path: String,
+    pub rtt_ms: Option<u32>,
+    pub tx_bps: u64,
+    pub rx_bps: u64,
+    pub last_error: Option<String>,
+    pub peers: Vec<PeerInfo>,
+}
+
+struct PingRequest {
+    reply: oneshot::Sender<Result<u32, ClientError>>,
+}
+
+pub struct ClientHandle {
+    shutdown_tx: watch::Sender<bool>,
+    snapshot_rx: watch::Receiver<ClientSnapshot>,
+    ping_tx: mpsc::Sender<PingRequest>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ClientHandle {
+    pub fn snapshot(&self) -> ClientSnapshot {
+        self.snapshot_rx.borrow().clone()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<ClientSnapshot> {
+        self.snapshot_rx.clone()
+    }
+
+    pub async fn ping(&self) -> Result<u32, ClientError> {
+        let (tx, rx) = oneshot::channel();
+        self.ping_tx
+            .send(PingRequest { reply: tx })
+            .await
+            .map_err(|_| ClientError::NotConnected)?;
+        rx.await.map_err(|_| ClientError::NotConnected)?
+    }
+
+    pub async fn stop(self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.task).await;
+    }
+}
+
+pub async fn start_client(
+    cfg: ClientConfig,
+    tun_override: Option<TunDevice>,
+) -> Result<ClientHandle, ClientError> {
+    crate::init_crypto();
+
+    let init = ClientSnapshot {
+        state: "connecting".into(),
+        gateway_id: cfg.gateway_id.clone(),
+        gw_ipv4: GW_IPV4.to_string(),
+        mtu: LAN_MTU,
+        ..Default::default()
+    };
+    let (snapshot_tx, snapshot_rx) = watch::channel(init);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (ping_tx, ping_rx) = mpsc::channel::<PingRequest>(8);
+
+    let task = tokio::spawn(run_client_loop(
+        cfg,
+        tun_override,
+        shutdown_rx,
+        snapshot_tx,
+        ping_rx,
+    ));
+
+    Ok(ClientHandle {
+        shutdown_tx,
+        snapshot_rx,
+        ping_tx,
+        task,
+    })
+}
+
+async fn run_client_loop(
+    cfg: ClientConfig,
+    mut tun_override: Option<TunDevice>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    snapshot_tx: watch::Sender<ClientSnapshot>,
+    mut ping_rx: mpsc::Receiver<PingRequest>,
+) {
+    let mut attempt: usize = 0;
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let target = match resolve_target(&cfg).await {
+            Ok(t) => t,
+            Err(err) => {
+                let fatal = matches!(
+                    err,
+                    ClientError::Api(crate::api::ApiError::Remote {
+                        status: 401 | 403 | 404,
+                        ..
+                    })
+                );
+                let mut snap = snapshot_tx.borrow().clone();
+                snap.state = if fatal {
+                    "disconnected"
+                } else {
+                    "reconnecting"
+                }
+                .into();
+                snap.last_error = Some(err.to_string());
+                let _ = snapshot_tx.send(snap);
+                if fatal || cfg.direct_override.is_some() {
+                    break;
+                }
+                let delay = RECONNECT_BACKOFF_SECS[attempt.min(RECONNECT_BACKOFF_SECS.len() - 1)];
+                attempt = attempt.saturating_add(1);
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(delay)) => continue,
+                }
+            }
+        };
+
+        let mut snap = snapshot_tx.borrow().clone();
+        snap.gateway_name = target.gateway_name.clone();
+        snap.state = if attempt == 0 {
+            "connecting"
+        } else {
+            "reconnecting"
+        }
+        .into();
+        let _ = snapshot_tx.send(snap);
+
+        let outcome = run_single_session(
+            &cfg,
+            &target,
+            tun_override.take(),
+            &mut shutdown_rx,
+            &snapshot_tx,
+            &mut ping_rx,
+        )
+        .await;
+
+        match outcome {
+            SessionEnd::Stopped => break,
+            SessionEnd::Kicked => {
+                let mut snap = snapshot_tx.borrow().clone();
+                snap.state = "kicked".into();
+                snap.ipv4.clear();
+                snap.peers.clear();
+                snap.tx_bps = 0;
+                snap.rx_bps = 0;
+                let _ = snapshot_tx.send(snap);
+                return;
+            }
+            SessionEnd::Disconnected(reason) => {
+                if *shutdown_rx.borrow() || cfg.direct_override.is_some() {
+                    break;
+                }
+                let delay = RECONNECT_BACKOFF_SECS[attempt.min(RECONNECT_BACKOFF_SECS.len() - 1)];
+                attempt = attempt.saturating_add(1);
+                warn!(gateway_id = %cfg.gateway_id, delay, "disconnected ({reason}), reconnecting");
+                let mut snap = snapshot_tx.borrow().clone();
+                snap.state = "reconnecting".into();
+                snap.last_error = Some(reason);
+                snap.tx_bps = 0;
+                snap.rx_bps = 0;
+                let _ = snapshot_tx.send(snap);
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(delay)) => continue,
+                }
+            }
+            SessionEnd::ConnectedThenLost(reason) => {
+                attempt = 0;
+                if *shutdown_rx.borrow() || cfg.direct_override.is_some() {
+                    break;
+                }
+                let delay = RECONNECT_BACKOFF_SECS[0];
+                warn!(gateway_id = %cfg.gateway_id, delay, "tunnel lost ({reason}), reconnecting");
+                let mut snap = snapshot_tx.borrow().clone();
+                snap.state = "reconnecting".into();
+                snap.last_error = Some(reason);
+                snap.tx_bps = 0;
+                snap.rx_bps = 0;
+                let _ = snapshot_tx.send(snap);
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(delay)) => continue,
+                }
+            }
+        }
+    }
+
+    let mut snap = snapshot_tx.borrow().clone();
+    snap.state = "disconnected".into();
+    snap.ipv4.clear();
+    snap.peers.clear();
+    snap.tx_bps = 0;
+    snap.rx_bps = 0;
+    let _ = snapshot_tx.send(snap);
+}
+
+enum SessionEnd {
+    Stopped,
+    Kicked,
+    Disconnected(String),
+    ConnectedThenLost(String),
+}
+
+async fn resolve_target(cfg: &ClientConfig) -> Result<DirectDialTarget, ClientError> {
+    if let Some(ov) = &cfg.direct_override {
+        return Ok(ov.clone());
+    }
+    let Some(cp) = &cfg.control_plane else {
+        return Err(ClientError::Iroh(
+            "missing control plane or direct target".into(),
+        ));
+    };
+    let resp = cp.api.connect(&cp.token, &cfg.gateway_id).await?;
+    let ep_id = EndpointId::from_str(&resp.gateway.endpoint_id)
+        .map_err(|e| ClientError::Iroh(format!("invalid endpoint_id: {e}")))?;
+    let addrs: Vec<TransportAddr> = resp
+        .gateway
+        .direct_addrs
+        .iter()
+        .filter_map(|s| s.parse::<SocketAddr>().ok())
+        .map(TransportAddr::Ip)
+        .collect();
+    if addrs.is_empty() {
+        return Err(ClientError::Iroh(
+            "gateway published no direct addresses".into(),
+        ));
+    }
+    Ok(DirectDialTarget {
+        addr: EndpointAddr::from_parts(ep_id, addrs),
+        ticket: resp.ticket,
+        gateway_name: resp.gateway.name,
+    })
+}
+
+async fn run_single_session(
+    cfg: &ClientConfig,
+    target: &DirectDialTarget,
+    tun_override: Option<TunDevice>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    snapshot_tx: &watch::Sender<ClientSnapshot>,
+    ping_rx: &mut mpsc::Receiver<PingRequest>,
+) -> SessionEnd {
+    let transport = QuicTransportConfig::builder()
+        .datagram_receive_buffer_size(Some(256 * 1024))
+        .datagram_send_buffer_size(256 * 1024)
+        .keep_alive_interval(Duration::from_secs(15))
+        .build();
+
+    let ep = match Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .transport_config(transport)
+        .bind()
+        .await
+    {
+        Ok(e) => e,
+        Err(e) => return SessionEnd::Disconnected(format!("bind failed: {e}")),
+    };
+
+    let conn = tokio::select! {
+        _ = shutdown_rx.changed() => {
+            ep.close().await;
+            return SessionEnd::Stopped;
+        }
+        res = tokio::time::timeout(Duration::from_secs(12), ep.connect(target.addr.clone(), ALPN)) => {
+            match res {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    ep.close().await;
+                    return SessionEnd::Disconnected(format!("direct dial failed: {e}"));
+                }
+                Err(_) => {
+                    ep.close().await;
+                    return SessionEnd::Disconnected("direct dial timed out".into());
+                }
+            }
+        }
+    };
+
+    let (mut send, mut recv) = match conn.open_bi().await {
+        Ok(pair) => pair,
+        Err(e) => {
+            conn.close(1u32.into(), b"open_bi_failed");
+            ep.close().await;
+            return SessionEnd::Disconnected(format!("control stream failed: {e}"));
+        }
+    };
+
+    let hello = ClientMsg::Hello {
+        ticket: target.ticket.clone(),
+        hostname: sanitize_hostname(&cfg.hostname),
+        lan_key: cfg.lan_key.clone().filter(|k| valid_lan_key(k)),
+    };
+    if let Err(e) = write_frame(&mut send, &hello).await {
+        conn.close(2u32.into(), b"hello_failed");
+        ep.close().await;
+        return SessionEnd::Disconnected(format!("hello write failed: {e}"));
+    }
+
+    let (local_ip, gw_ip, mtu, shared) = match tokio::time::timeout(
+        Duration::from_secs(10),
+        read_frame::<_, ServerMsg>(&mut recv),
+    )
+    .await
+    {
+        Ok(Ok(ServerMsg::Assigned {
+            ipv4,
+            gw_ipv4,
+            mtu,
+            shared,
+        })) => {
+            let ip: Ipv4Addr = match ipv4.split('/').next().and_then(|s| s.parse().ok()) {
+                Some(ip) => ip,
+                None => {
+                    ep.close().await;
+                    return SessionEnd::Disconnected("invalid assigned ipv4".into());
+                }
+            };
+            (ip, gw_ipv4, mtu, shared)
+        }
+        Ok(Ok(ServerMsg::Kick { reason })) => {
+            ep.close().await;
+            if reason == "kicked" {
+                return SessionEnd::Kicked;
+            }
+            return SessionEnd::Disconnected(format!("rejected: {reason}"));
+        }
+        _ => {
+            ep.close().await;
+            return SessionEnd::Disconnected("handshake rejected or timed out".into());
+        }
+    };
+
+    let tun = match tun_override {
+        Some(t) => Arc::new(t),
+        None => match TunDevice::open_system(&TunConfig {
+            ipv4: local_ip,
+            mtu,
+            wintun_path: cfg.wintun_path.clone(),
+        }) {
+            Ok(t) => Arc::new(t),
+            Err(e) => {
+                conn.close(3u32.into(), b"tun_failed");
+                ep.close().await;
+                return SessionEnd::Disconnected(format!("failed to open TUN: {e}"));
+            }
+        },
+    };
+
+    let (reflector_tx, mut reflector_rx) = mpsc::channel::<Bytes>(128);
+    let reflector = if matches!(&*tun, TunDevice::System { .. }) {
+        Some(Arc::new(DiscoveryReflector::start(local_ip, reflector_tx)))
+    } else {
+        None
+    };
+
+    info!(gateway = %target.gateway_name, ipv4 = %local_ip, shared, "connected to Gateway");
+    let (path_label, rtt_ms) = describe_client_path(&conn);
+    let _ = snapshot_tx.send(ClientSnapshot {
+        state: "connected".into(),
+        gateway_id: cfg.gateway_id.clone(),
+        gateway_name: target.gateway_name.clone(),
+        ipv4: format!("{local_ip}/24"),
+        gw_ipv4: gw_ip.clone(),
+        mtu,
+        shared,
+        path: path_label,
+        rtt_ms,
+        tx_bps: 0,
+        rx_bps: 0,
+        last_error: None,
+        peers: Vec::new(),
+    });
+
+    let tx_bytes = Arc::new(AtomicU64::new(0));
+    let rx_bytes = Arc::new(AtomicU64::new(0));
+    type PendingPing = Option<(u64, Instant, oneshot::Sender<Result<u32, ClientError>>)>;
+    let pending_ping: Arc<Mutex<PendingPing>> = Arc::new(Mutex::new(None));
+    let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ClientMsg>(16);
+    let (session_err_tx, mut session_err_rx) = mpsc::channel::<SessionEnd>(4);
+
+    // Control writer task (sends Ping)
+    let ctrl_writer = tokio::spawn(async move {
+        while let Some(msg) = ctrl_out_rx.recv().await {
+            if write_frame(&mut send, &msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Control reader task (receives Peers, Kick, Pong)
+    let snap_ctrl = snapshot_tx.clone();
+    let ping_slot = pending_ping.clone();
+    let err_ctrl = session_err_tx.clone();
+    let conn_ctrl = conn.clone();
+    let ctrl_reader = tokio::spawn(async move {
+        loop {
+            match read_frame::<_, ServerMsg>(&mut recv).await {
+                Ok(ServerMsg::Peers { peers }) => {
+                    let mut cur = snap_ctrl.borrow().clone();
+                    cur.peers = peers;
+                    let _ = snap_ctrl.send(cur);
+                }
+                Ok(ServerMsg::Kick { reason }) => {
+                    let end = if reason == "kicked" {
+                        SessionEnd::Kicked
+                    } else {
+                        SessionEnd::ConnectedThenLost(reason)
+                    };
+                    let _ = err_ctrl.try_send(end);
+                    break;
+                }
+                Ok(ServerMsg::Pong { seq }) => {
+                    let mut guard = ping_slot.lock().await;
+                    if let Some((expected, sent_at, reply)) = guard.take() {
+                        if expected == seq {
+                            let ms = sent_at.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            let mut cur = snap_ctrl.borrow().clone();
+                            cur.rtt_ms = Some(ms);
+                            let _ = snap_ctrl.send(cur);
+                            let _ = reply.send(Ok(ms));
+                        } else {
+                            *guard = Some((expected, sent_at, reply));
+                        }
+                    }
+                }
+                Ok(ServerMsg::Assigned { .. }) => {}
+                Err(e) => {
+                    let _ = err_ctrl.try_send(classify_conn_end(
+                        &conn_ctrl,
+                        format!("control stream closed: {e}"),
+                    ));
+                    break;
+                }
+            }
+        }
+    });
+
+    // TUN -> Iroh datagram sender (plus discovery reflector)
+    let tun_read = tun.clone();
+    let conn_send = conn.clone();
+    let tx_cnt = tx_bytes.clone();
+    let err_tx = session_err_tx.clone();
+    let outbound_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; LAN_MTU as usize + 64];
+        loop {
+            tokio::select! {
+                maybe_reflected = reflector_rx.recv() => {
+                    if let Some(pkt) = maybe_reflected {
+                        let len = pkt.len() as u64;
+                        if conn_send.send_datagram(pkt).is_ok() {
+                            tx_cnt.fetch_add(len, Ordering::Relaxed);
+                        }
+                    }
+                }
+                res = tun_read.recv(&mut buf) => {
+                    match res {
+                        Ok(n) if n >= 20 && n <= LAN_MTU as usize => {
+                            if (buf[0] >> 4) != 4 {
+                                continue;
+                            }
+                            let pkt = Bytes::copy_from_slice(&buf[..n]);
+                            match conn_send.send_datagram(pkt) {
+                                Ok(()) => {
+                                    tx_cnt.fetch_add(n as u64, Ordering::Relaxed);
+                                }
+                                Err(e) => {
+                                    debug!("send_datagram error: {e}");
+                                    let _ = err_tx.try_send(classify_conn_end(
+                                        &conn_send,
+                                        format!("datagram send: {e}"),
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            let _ = err_tx.try_send(SessionEnd::ConnectedThenLost(format!("tun recv: {e}")));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    // Iroh datagram receiver -> shared port filter + macOS broadcast rewrite -> TUN
+    let tun_write = tun.clone();
+    let conn_recv = conn.clone();
+    let rx_cnt = rx_bytes.clone();
+    let refl_in = reflector.clone();
+    let err_rx = session_err_tx.clone();
+    let inbound_task = tokio::spawn(async move {
+        loop {
+            match conn_recv.read_datagram().await {
+                Ok(pkt) => {
+                    if pkt.len() < 20 || pkt.len() > LAN_MTU as usize {
+                        continue;
+                    }
+                    let Some(hdr) = parse_ipv4(&pkt) else {
+                        continue;
+                    };
+                    // Shared Gateway protection: block inbound TCP 22 & 80 before writing to TUN.
+                    if shared && should_drop_shared_ingress(&pkt) {
+                        continue;
+                    }
+                    rx_cnt.fetch_add(pkt.len() as u64, Ordering::Relaxed);
+
+                    // Deliver whitelisted game discovery multicast packets via local UDP reflector.
+                    if is_discovery_multicast(&hdr, &pkt)
+                        && let (Some(refl), Some((_, dport))) =
+                            (&refl_in, transport_ports(&hdr, &pkt))
+                        && hdr.total_len >= hdr.ihl + 8
+                    {
+                        refl.deliver_remote_multicast(
+                            hdr.dst,
+                            dport,
+                            &pkt[hdr.ihl + 8..hdr.total_len],
+                        )
+                        .await;
+                    }
+
+                    // macOS utun is IFF_POINTOPOINT and drops broadcast packets; rewrite to local unicast.
+                    if cfg!(target_os = "macos") && is_lan_broadcast(&hdr, &pkt) {
+                        let mut rewritten = pkt.to_vec();
+                        if rewrite_dst_ipv4(&mut rewritten, local_ip) {
+                            let _ = tun_write.send(&rewritten).await;
+                        }
+                    } else {
+                        let _ = tun_write.send(&pkt).await;
+                    }
+                }
+                Err(e) => {
+                    let _ = err_rx.try_send(classify_conn_end(
+                        &conn_recv,
+                        format!("datagram recv closed: {e}"),
+                    ));
+                    break;
+                }
+            }
+        }
+    });
+
+    // Telemetry + Ping loop
+    let mut seq = 1u64;
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut prev_tx = 0u64;
+    let mut prev_rx = 0u64;
+
+    let end = loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => break SessionEnd::Stopped,
+            Some(end) = session_err_rx.recv() => break end,
+            Some(req) = ping_rx.recv() => {
+                let s = seq;
+                seq = seq.wrapping_add(1);
+                {
+                    let mut guard = pending_ping.lock().await;
+                    if let Some((_, _, old)) = guard.replace((s, Instant::now(), req.reply)) {
+                        let _ = old.send(Err(ClientError::PingTimeout));
+                    }
+                }
+                let _ = ctrl_out_tx.try_send(ClientMsg::Ping { seq: s });
+            }
+            _ = tick.tick() => {
+                let cur_tx = tx_bytes.load(Ordering::Relaxed);
+                let cur_rx = rx_bytes.load(Ordering::Relaxed);
+                let (path_label, rtt) = describe_client_path(&conn);
+                let mut cur = snapshot_tx.borrow().clone();
+                cur.tx_bps = cur_tx.saturating_sub(prev_tx);
+                cur.rx_bps = cur_rx.saturating_sub(prev_rx);
+                cur.path = path_label;
+                if let Some(ms) = rtt {
+                    cur.rtt_ms = Some(ms);
+                }
+                let _ = snapshot_tx.send(cur);
+                prev_tx = cur_tx;
+                prev_rx = cur_rx;
+            }
+        }
+    };
+
+    ctrl_writer.abort();
+    ctrl_reader.abort();
+    outbound_task.abort();
+    inbound_task.abort();
+    conn.close(0u32.into(), b"disconnect");
+    ep.close().await;
+    drop(reflector);
+    drop(tun);
+    end
+}
+
+fn classify_conn_end(conn: &Connection, fallback: String) -> SessionEnd {
+    if let Some(iroh::endpoint::ConnectionError::ApplicationClosed(ac)) = conn.close_reason()
+        && ac.error_code.into_inner() == 1
+        && ac.reason.as_ref() == b"kicked"
+    {
+        return SessionEnd::Kicked;
+    }
+    SessionEnd::ConnectedThenLost(fallback)
+}
+
+fn describe_client_path(conn: &Connection) -> (String, Option<u32>) {
+    let paths = conn.paths();
+    let best = paths
+        .iter()
+        .find(|p| p.is_selected())
+        .or_else(|| paths.iter().next());
+    let Some(p) = best else {
+        return ("p2p".into(), None);
+    };
+    let rtt_ms = Some(p.rtt().as_millis().min(u32::MAX as u128) as u32);
+    let label = match p.remote_addr() {
+        TransportAddr::Ip(sa) => match sa.ip() {
+            IpAddr::V6(v6) if is_global_v6(v6) => "ipv6",
+            IpAddr::V4(v4) if is_public_v4(v4) => "p2p",
+            _ => "lan",
+        },
+        _ => "p2p",
+    };
+    (label.to_string(), rtt_ms)
+}

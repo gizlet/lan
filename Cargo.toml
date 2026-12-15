@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/lan-core",
+  "crates/lan-daemon",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/gizlet/lan"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
