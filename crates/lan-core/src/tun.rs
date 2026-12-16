@@ -1,11 +1,13 @@
-//! Cross-platform TUN abstraction (`MTU = 1150`, pure IPv4 `10.199.0.x/24`).
+//! Cross-platform TUN abstraction (`MTU = 1150`, pure IPv4 `10.199.n.x/24`).
 //!
-//! - Linux: creates `gizlet-lan0` with `IFF_BROADCAST | IFF_MULTICAST` and `10.199.0.x/24`.
+//! - Linux: creates `gizlet-lan0` (a client) or `gizlet-lan<n>` (the host of `10.199.n.0/24`) with
+//!   `IFF_BROADCAST | IFF_MULTICAST` and broadcast address `10.199.n.255`.
 //! - macOS: creates `utunN` with automatic route association; caller rewrites incoming broadcasts
-//!   to local unicast `10.199.0.k` because macOS `utun` is `IFF_POINTOPOINT`.
-//! - Windows: loads `wintun.dll` from an explicit verified path (or beside the binary) and marks
-//!   the adapter's network profile as `Private` via COM `INetworkListManager` so Windows Firewall
-//!   permits LAN game discovery & broadcasts.
+//!   to local unicast `10.199.n.k` because macOS `utun` is `IFF_POINTOPOINT`.
+//! - Windows: loads `wintun.dll` from an explicit verified path (or beside the binary), names the
+//!   adapter `Gizlet LAN` (a client) or `Gizlet LAN <n>` (a host), and marks its network profile as
+//!   `Private` via COM `INetworkListManager` so Windows Firewall permits LAN game discovery &
+//!   broadcasts.
 //! - Testing: `ChannelTun` provides an in-memory TUN pair for deterministic real-Iroh tests.
 
 use std::io;
@@ -19,13 +21,35 @@ use tracing::info;
 #[cfg(target_os = "windows")]
 use tracing::warn;
 
-use crate::protocol::LAN_MTU;
+use crate::protocol::{LAN_MTU, LanNet};
+
+/// Linux interface / Windows adapter name of a client's TUN.
+#[cfg(target_os = "windows")]
+pub const CLIENT_TUN_NAME: &str = "Gizlet LAN";
+/// Linux interface / Windows adapter name of a client's TUN.
+#[cfg(not(target_os = "windows"))]
+pub const CLIENT_TUN_NAME: &str = "gizlet-lan0";
+
+/// Interface name of the TUN a host opens for `net`, so several hosts on one computer never
+/// share a name: `gizlet-lan<n>` on Linux, `Gizlet LAN <n>` on Windows. macOS numbers `utun`
+/// interfaces itself.
+pub fn host_tun_name(net: LanNet) -> String {
+    if cfg!(target_os = "windows") {
+        format!("Gizlet LAN {}", net.n())
+    } else {
+        format!("gizlet-lan{}", net.n())
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct TunConfig {
+    /// This side's address; the interface gets `<ipv4>/24`.
     pub ipv4: Ipv4Addr,
     pub mtu: u16,
     pub wintun_path: Option<PathBuf>,
+    /// Interface (Linux) or adapter (Windows) name; ignored on macOS. Defaults to
+    /// [`CLIENT_TUN_NAME`].
+    pub name: Option<String>,
 }
 
 impl TunConfig {
@@ -34,7 +58,14 @@ impl TunConfig {
             ipv4,
             mtu: LAN_MTU,
             wintun_path: None,
+            name: None,
         }
+    }
+
+    /// The broadcast address of `<ipv4>/24`.
+    pub fn broadcast(&self) -> Ipv4Addr {
+        let o = self.ipv4.octets();
+        Ipv4Addr::new(o[0], o[1], o[2], 255)
     }
 }
 
@@ -58,7 +89,7 @@ impl TunDevice {
 
         #[cfg(target_os = "linux")]
         {
-            builder = builder.name("gizlet-lan0");
+            builder = builder.name(cfg.name.as_deref().unwrap_or(CLIENT_TUN_NAME));
         }
 
         #[cfg(target_os = "macos")]
@@ -68,7 +99,9 @@ impl TunDevice {
 
         #[cfg(target_os = "windows")]
         {
-            builder = builder.name("Gizlet LAN").description("Gizlet Virtual LAN");
+            builder = builder
+                .name(cfg.name.as_deref().unwrap_or(CLIENT_TUN_NAME))
+                .description("Gizlet Virtual LAN");
             if let Some(path) = &cfg.wintun_path {
                 builder = builder.wintun_file(path.to_string_lossy().into_owned());
             } else if let Ok(exe) = std::env::current_exe()
@@ -82,10 +115,12 @@ impl TunDevice {
         }
 
         let dev = builder.build_async()?;
-        let name = dev.name().unwrap_or_else(|_| "gizlet-lan0".to_string());
+        let name = dev
+            .name()
+            .unwrap_or_else(|_| cfg.name.clone().unwrap_or_else(|| CLIENT_TUN_NAME.into()));
 
         #[cfg(target_os = "linux")]
-        configure_linux_flags(&name);
+        configure_linux_flags(&name, cfg.broadcast());
 
         #[cfg(target_os = "windows")]
         configure_windows_private_profile(&name);
@@ -155,9 +190,9 @@ impl TunDevice {
     }
 }
 
-/// Ensure Linux TUN interface has `IFF_BROADCAST | IFF_MULTICAST` and `brd 10.199.0.255` enabled.
+/// Ensure Linux TUN interface has `IFF_BROADCAST | IFF_MULTICAST` and `brd 10.199.n.255` enabled.
 #[cfg(target_os = "linux")]
-fn configure_linux_flags(ifname: &str) {
+fn configure_linux_flags(ifname: &str, broadcast: Ipv4Addr) {
     use std::ffi::CString;
     let Ok(cname) = CString::new(ifname) else {
         return;
@@ -182,11 +217,11 @@ fn configure_linux_flags(ifname: &str) {
                     as i16;
             let _ = libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &ifr);
         }
-        // Set IPv4 broadcast address to 10.199.0.255.
+        // Set the IPv4 broadcast address to 10.199.n.255.
         let mut sin: libc::sockaddr_in = std::mem::zeroed();
         sin.sin_family = libc::AF_INET as u16;
         sin.sin_addr = libc::in_addr {
-            s_addr: u32::from_ne_bytes([10, 199, 0, 255]),
+            s_addr: u32::from_ne_bytes(broadcast.octets()),
         };
         std::ptr::copy_nonoverlapping(
             &sin as *const libc::sockaddr_in as *const u8,
@@ -264,4 +299,26 @@ fn configure_windows_private_profile(adapter_name: &str) {
         }
         warn!("could not find Gizlet LAN adapter in NetworkListManager to mark Private");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosts_name_their_interfaces_by_subnet_and_compute_broadcast() {
+        let name = host_tun_name(LanNet::new(12));
+        if cfg!(target_os = "windows") {
+            assert_eq!(name, "Gizlet LAN 12");
+        } else {
+            assert_eq!(name, "gizlet-lan12");
+        }
+        // Linux interface names are at most 15 bytes.
+        assert!(host_tun_name(LanNet::new(255)).len() <= 15);
+        assert_ne!(host_tun_name(LanNet::new(1)), CLIENT_TUN_NAME);
+
+        let cfg = TunConfig::new(Ipv4Addr::new(10, 199, 7, 1));
+        assert_eq!(cfg.broadcast(), Ipv4Addr::new(10, 199, 7, 255));
+        assert_eq!(cfg.name, None);
+    }
 }

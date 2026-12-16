@@ -1,3 +1,4 @@
+/** One device online in this LAN, as `gizlet-lan host` reports it. */
 export interface PeerInfo {
   user_id?: string;
   handle: string;
@@ -6,6 +7,7 @@ export interface PeerInfo {
   client: string;
   role: string;
   lan_key?: string;
+  /** `"lan" | "ipv6" | "p2p"` (public IPv4) */
   path?: string;
   rtt_ms?: number;
   tx_bps: number;
@@ -21,123 +23,71 @@ export interface DirectReachability {
   direct_addrs: string[];
 }
 
-export interface DaemonStatus {
+/** `GET /api/status` and every `/ws` message. */
+export interface HostStatus {
   version: string;
-  signed_in: boolean;
-  user_id?: string;
-  handle?: string;
-  api_base?: string;
-  dashboard_port: number;
-  mode: "idle" | "host" | "client";
-  state: string;
-  gateway_id?: string;
-  gateway_name?: string;
-  endpoint_id?: string;
-  ipv4?: string;
-  gw_ipv4?: string;
+  state: "running" | "ended";
+  ended?: "taken_over" | "gateway_deleted" | "unauthorized" | string;
+  gateway_id: string;
+  gateway_name: string;
+  hostname: string;
+  net: number;
+  subnet: string;
+  ipv4: string;
+  udp_port: number;
+  status_port: number;
+  endpoint_id: string;
   mtu: number;
   max_devices: number;
   rev: number;
   shared: boolean;
-  path?: string;
-  rtt_ms?: number;
   tx_bps: number;
   rx_bps: number;
   broadcast_pps: number;
-  last_error?: string;
-  reachability?: DirectReachability;
+  reachability: DirectReachability;
   peers: PeerInfo[];
 }
 
-export interface GatewaySummary {
-  id: string;
-  name: string;
-  owner_user_id: string;
-  owner_handle: string | null;
-  owner_name: string;
-  role: "admin" | "member";
-  status: string;
-  join_code: string | null;
-  accept_applies: boolean;
-  max_devices: number;
-  rev: number;
-  shared: boolean;
-  member_count: number;
-  pending_count: number;
-  online: boolean;
-  host_seen_at: string | null;
+export async function fetchStatus(): Promise<HostStatus> {
+  const res = await fetch("/api/status", { cache: "no-store" });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()) as HostStatus;
 }
 
-export interface GatewayInvite {
-  gateway_id: string;
-  gateway_name: string;
-  owner_handle: string | null;
-  owner_name: string;
-  invited_by_handle: string | null;
-  online: boolean;
+/**
+ * Streams status updates over `/ws`, reconnecting after drops. Calls `onDown` while the host
+ * cannot be reached. Returns a function that stops streaming.
+ */
+export function streamStatus(onStatus: (s: HostStatus) => void, onDown: (down: boolean) => void): () => void {
+  let ws: WebSocket | null = null;
+  let closed = false;
+  let timer: number | undefined;
+  let failures = 0;
+  const connect = () => {
+    if (closed) return;
+    ws = new WebSocket(`ws://${location.host}/ws`);
+    ws.onopen = () => {
+      failures = 0;
+      onDown(false);
+    };
+    ws.onmessage = (ev) => {
+      try {
+        onStatus(JSON.parse(ev.data) as HostStatus);
+      } catch {
+        // ignore a malformed frame
+      }
+    };
+    ws.onclose = () => {
+      if (closed) return;
+      failures += 1;
+      if (failures >= 2) onDown(true);
+      timer = window.setTimeout(connect, Math.min(5000, 1000 * failures));
+    };
+  };
+  connect();
+  return () => {
+    closed = true;
+    if (timer) clearTimeout(timer);
+    ws?.close();
+  };
 }
-
-export interface GatewayApplication {
-  gateway_id: string;
-  gateway_name: string;
-  owner_handle: string | null;
-  owner_name: string;
-}
-
-export interface MyGatewaysResponse {
-  gateways: GatewaySummary[];
-  invites: GatewayInvite[];
-  applications: GatewayApplication[];
-}
-
-export interface GatewayMember {
-  user_id: string;
-  handle: string | null;
-  name: string;
-  role: string;
-  status: "pending_admin" | "pending_user" | "active" | "kicked";
-  kicked_at: string | null;
-}
-
-export interface MembersResponse {
-  gateway_id: string;
-  rev: number;
-  members: GatewayMember[];
-}
-
-async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const res = await fetch(path, {
-    method,
-    credentials: "same-origin",
-    headers: body === undefined ? {} : { "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  if (res.ok) {
-    if (res.status === 204) return undefined as T;
-    return res.json() as Promise<T>;
-  }
-  const err = await res.json().catch(() => null);
-  throw new Error(err?.error?.message || err?.message || `HTTP ${res.status}`);
-}
-
-export const api = {
-  status: () => req<DaemonStatus>("GET", "/api/status"),
-  gateways: () => req<MyGatewaysResponse>("GET", "/api/gateways"),
-  createGateway: (name: string) => req<GatewaySummary>("POST", "/api/gateways", { name }),
-  updateGateway: (id: string, patch: { name?: string; accept_applies?: boolean; reset_join_code?: boolean }) =>
-    req<GatewaySummary>("PATCH", `/api/gateways/${encodeURIComponent(id)}`, patch),
-  deleteGateway: (id: string) => req<void>("DELETE", `/api/gateways/${encodeURIComponent(id)}`),
-  members: (id: string) => req<MembersResponse>("GET", `/api/gateways/${encodeURIComponent(id)}/members`),
-  apply: (join_code: string) => req<{ gateway_id: string; gateway_name: string; status: string }>("POST", "/api/gateways/apply", { join_code }),
-  invite: (id: string, handle: string) => req<unknown>("POST", `/api/gateways/${encodeURIComponent(id)}/invite`, { handle }),
-  approve: (id: string, userId: string) =>
-    req<unknown>("POST", `/api/gateways/${encodeURIComponent(id)}/members/${encodeURIComponent(userId)}/approve`, {}),
-  removeMember: (id: string, userId: string) =>
-    req<{ action: string; rev: number }>("DELETE", `/api/gateways/${encodeURIComponent(id)}/members/${encodeURIComponent(userId)}`),
-  startHost: (gateway_id: string, takeover = false) =>
-    req<DaemonStatus>("POST", "/api/host/start", { gateway_id, takeover }),
-  stop: () => req<DaemonStatus>("POST", "/api/stop", {}),
-  connectClient: (gateway_id: string) => req<DaemonStatus>("POST", "/api/client/connect", { gateway_id }),
-  ping: () => req<{ rtt_ms: number }>("POST", "/api/ping", {}),
-  browserUrl: () => req<{ url: string }>("POST", "/api/dashboard/launch-url", {}),
-};

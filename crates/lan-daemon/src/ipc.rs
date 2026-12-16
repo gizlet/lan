@@ -1,14 +1,30 @@
 //! Local privileged NDJSON IPC server:
 //! - Linux / macOS: Unix domain socket (`/run/gizlet/lan.sock` or `--socket`), with peer-UID check.
 //! - Windows: ACL-protected Named Pipe (`\\.\pipe\gizlet-lan` or `--pipe`), rejecting remote clients.
+//!
+//! One JSON request per line, one JSON reply per line (`{"ok":true,...}` or
+//! `{"ok":false,"error":"...","code":"..."}`), except `subscribe` and `hosts_subscribe`, which turn
+//! the connection into a stream of updates until the client closes it.
+//!
+//! - Client mode (handhelds): `auth_sync`, `auth_clear`, `connect`, `disconnect`, `status`,
+//!   `ping`, `subscribe`.
+//! - Hosting (desktops): `host_start` starts one `gizlet-lan host` for a Gateway on
+//!   `10.199.<net>.0/24`; `host_stop` stops it; `hosts` lists them; `hosts_subscribe` streams
+//!   `{"hosts":[...]}` on every change. A host belongs to the connection that sent
+//!   `host_start` and stops when that connection closes, so a launcher keeps one connection open
+//!   while it hosts.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tracing::{debug, info, warn};
 
+use crate::hosts::HostStart;
 use crate::state::{AuthCredentials, DaemonState};
+
+static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -33,18 +49,27 @@ pub enum IpcRequest {
         #[serde(default)]
         lan_key: Option<String>,
     },
+    /// Host a Gateway: one `gizlet-lan host` on `10.199.<net>.0/24` (UDP `51820 + net`, status
+    /// page `127.0.0.1:7779 + net`), signed in with `token` against `api_base`.
     HostStart {
         gateway_id: String,
+        net: u8,
+        token: String,
+        api_base: String,
         #[serde(default)]
         hostname: Option<String>,
         #[serde(default)]
         takeover: bool,
     },
+    HostStop {
+        gateway_id: String,
+    },
+    Hosts,
+    HostsSubscribe,
     Disconnect,
     Stop,
     Status,
     Ping,
-    DashboardToken,
     Subscribe,
 }
 
@@ -53,11 +78,43 @@ struct IpcResponse {
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     data: Option<serde_json::Value>,
 }
 
+impl IpcResponse {
+    fn ok(data: Option<serde_json::Value>) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            code: None,
+            data,
+        }
+    }
+
+    fn err(error: String) -> Self {
+        Self {
+            ok: false,
+            error: Some(error),
+            code: None,
+            data: None,
+        }
+    }
+}
+
 async fn handle_connection<S>(stream: S, state: Arc<DaemonState>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let conn = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
+    serve_connection(stream, &state, conn).await;
+    // Hosts started over this connection stop with it (the launcher quit or crashed).
+    state.hosts.stop_owned_by(conn);
+}
+
+async fn serve_connection<S>(stream: S, state: &Arc<DaemonState>, conn: u64)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -72,11 +129,7 @@ where
             Ok(n) if n > 64 * 1024 => {
                 let _ = write_json_line(
                     &mut write_half,
-                    &IpcResponse {
-                        ok: false,
-                        error: Some("request too large".into()),
-                        data: None,
-                    },
+                    &IpcResponse::err("request too large".into()),
                 )
                 .await;
                 break;
@@ -97,69 +150,99 @@ where
             Err(e) => {
                 let _ = write_json_line(
                     &mut write_half,
-                    &IpcResponse {
-                        ok: false,
-                        error: Some(format!("bad request: {e}")),
-                        data: None,
-                    },
+                    &IpcResponse::err(format!("bad request: {e}")),
                 )
                 .await;
                 continue;
             }
         };
 
-        if matches!(req, IpcRequest::Subscribe) {
-            let mut rx = state.subscribe();
-            let initial = rx.borrow().clone();
-            if write_json_line(&mut write_half, &initial).await.is_err() {
+        match req {
+            IpcRequest::Subscribe => {
+                let rx = state.subscribe();
+                stream_updates(&mut reader, &mut write_half, rx, |s| {
+                    serde_json::to_value(s).ok()
+                })
+                .await;
                 break;
             }
-            while rx.changed().await.is_ok() {
-                let snap = rx.borrow().clone();
-                if write_json_line(&mut write_half, &snap).await.is_err() {
+            IpcRequest::HostsSubscribe => {
+                let rx = state.hosts.subscribe();
+                stream_updates(&mut reader, &mut write_half, rx, |hosts| {
+                    Some(serde_json::json!({ "hosts": hosts }))
+                })
+                .await;
+                break;
+            }
+            req => {
+                let resp = dispatch_request(req, state, conn).await;
+                if write_json_line(&mut write_half, &resp).await.is_err() {
                     break;
                 }
             }
-            break;
-        }
-
-        let resp = dispatch_request(req, &state).await;
-        if write_json_line(&mut write_half, &resp).await.is_err() {
-            break;
         }
     }
 }
 
-async fn dispatch_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcResponse {
+/// Write the current value and then every change, until the client closes the connection (or a
+/// write fails). Reading at the same time notices the close even when nothing changes.
+async fn stream_updates<R, W, T, F>(
+    reader: &mut R,
+    writer: &mut W,
+    mut rx: tokio::sync::watch::Receiver<T>,
+    render: F,
+) where
+    R: AsyncBufReadExt + Unpin,
+    W: AsyncWrite + Unpin,
+    T: Clone,
+    F: Fn(&T) -> Option<serde_json::Value>,
+{
+    let mut ignored = String::new();
+    loop {
+        let value = rx.borrow_and_update().clone();
+        if let Some(v) = render(&value)
+            && write_json_line(writer, &v).await.is_err()
+        {
+            return;
+        }
+        loop {
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    break;
+                }
+                read = reader.read_line(&mut ignored) => {
+                    match read {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => ignored.clear(),
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn dispatch_request(req: IpcRequest, state: &Arc<DaemonState>, conn: u64) -> IpcResponse {
+    let status = |st| IpcResponse::ok(serde_json::to_value(st).ok());
     match req {
         IpcRequest::AuthSync {
             token,
             api_base,
             user_id,
             handle,
-        } => {
-            let st = state
+        } => status(
+            state
                 .set_auth(AuthCredentials {
                     token,
                     api_base,
                     user_id,
                     handle,
                 })
-                .await;
-            IpcResponse {
-                ok: true,
-                error: None,
-                data: serde_json::to_value(st).ok(),
-            }
-        }
-        IpcRequest::AuthClear => {
-            let st = state.clear_auth().await;
-            IpcResponse {
-                ok: true,
-                error: None,
-                data: serde_json::to_value(st).ok(),
-            }
-        }
+                .await,
+        ),
+        IpcRequest::AuthClear => status(state.clear_auth().await),
         IpcRequest::Connect {
             gateway_id,
             api_base,
@@ -170,69 +253,49 @@ async fn dispatch_request(req: IpcRequest, state: &Arc<DaemonState>) -> IpcRespo
             .start_client_mode(gateway_id, api_base, token, hostname, lan_key)
             .await
         {
-            Ok(st) => IpcResponse {
-                ok: true,
-                error: None,
-                data: serde_json::to_value(st).ok(),
-            },
-            Err(e) => IpcResponse {
-                ok: false,
-                error: Some(e),
-                data: None,
-            },
+            Ok(st) => status(st),
+            Err(e) => IpcResponse::err(e),
+        },
+        IpcRequest::Disconnect | IpcRequest::Stop => status(state.stop_tunnel().await),
+        IpcRequest::Status => status(state.status()),
+        IpcRequest::Ping => match state.ping().await {
+            Ok(rtt_ms) => IpcResponse::ok(Some(serde_json::json!({ "rtt_ms": rtt_ms }))),
+            Err(e) => IpcResponse::err(e),
         },
         IpcRequest::HostStart {
             gateway_id,
+            net,
+            token,
+            api_base,
             hostname,
             takeover,
-        } => match state.start_host_mode(gateway_id, hostname, takeover).await {
-            Ok(st) => IpcResponse {
-                ok: true,
-                error: None,
-                data: serde_json::to_value(st).ok(),
-            },
-            Err(e) => IpcResponse {
-                ok: false,
-                error: Some(e),
-                data: None,
-            },
-        },
-        IpcRequest::Disconnect | IpcRequest::Stop => {
-            let st = state.stop_tunnel().await;
-            IpcResponse {
-                ok: true,
-                error: None,
-                data: serde_json::to_value(st).ok(),
+        } => {
+            let req = HostStart {
+                gateway_id,
+                net,
+                token,
+                api_base,
+                hostname: hostname.or_else(|| Some(state.default_hostname.clone())),
+                takeover,
+            };
+            match state.hosts.start(conn, req).await {
+                Ok(entry) => IpcResponse::ok(Some(serde_json::json!({ "host": entry }))),
+                Err(e) => IpcResponse {
+                    ok: false,
+                    error: Some(e.message),
+                    code: Some(e.code.to_string()),
+                    data: None,
+                },
             }
         }
-        IpcRequest::Status => IpcResponse {
-            ok: true,
-            error: None,
-            data: serde_json::to_value(state.status()).ok(),
-        },
-        IpcRequest::Ping => match state.ping().await {
-            Ok(rtt_ms) => IpcResponse {
-                ok: true,
-                error: None,
-                data: Some(serde_json::json!({ "rtt_ms": rtt_ms })),
-            },
-            Err(e) => IpcResponse {
-                ok: false,
-                error: Some(e),
-                data: None,
-            },
-        },
-        IpcRequest::DashboardToken => {
-            let token = state.mint_launch_token().await;
-            let port = state.dashboard_port();
-            let url = format!("http://127.0.0.1:{port}/auth/launch?token={token}");
-            IpcResponse {
-                ok: true,
-                error: None,
-                data: Some(serde_json::json!({ "token": token, "port": port, "url": url })),
-            }
+        IpcRequest::HostStop { gateway_id } => {
+            let found = state.hosts.stop(&gateway_id);
+            IpcResponse::ok(Some(serde_json::json!({ "stopped": found })))
         }
-        IpcRequest::Subscribe => unreachable!(),
+        IpcRequest::Hosts => {
+            IpcResponse::ok(Some(serde_json::json!({ "hosts": state.hosts.list() })))
+        }
+        IpcRequest::Subscribe | IpcRequest::HostsSubscribe => unreachable!(),
     }
 }
 
@@ -392,8 +455,8 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     #[tokio::test]
-    async fn ipc_status_auth_sync_and_dashboard_token() {
-        let state = DaemonState::new(7780, None, vec![], None, None);
+    async fn ipc_status_auth_and_host_requests() {
+        let state = DaemonState::new(None, None);
         let (client, server) = tokio::io::duplex(4096);
         let srv_state = state.clone();
         let srv = tokio::spawn(async move {
@@ -402,47 +465,73 @@ mod tests {
 
         let (rd, mut wr) = tokio::io::split(client);
         let mut lines = BufReader::new(rd).lines();
+        let mut call = async |req: &str| -> serde_json::Value {
+            wr.write_all(req.as_bytes()).await.unwrap();
+            wr.write_all(b"\n").await.unwrap();
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap()
+        };
 
-        wr.write_all(b"{\"op\":\"status\"}\n").await.unwrap();
-        let line = lines.next_line().await.unwrap().unwrap();
-        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let v = call(r#"{"op":"status"}"#).await;
         assert_eq!(v["ok"], true);
         assert_eq!(v["signed_in"], false);
         assert_eq!(v["mode"], "idle");
 
-        wr.write_all(
-            b"{\"op\":\"auth_sync\",\"token\":\"tok-123\",\"api_base\":\"https://gizlet.io\",\"user_id\":\"u1\",\"handle\":\"alice\"}\n",
-        )
-        .await
-        .unwrap();
-        let line = lines.next_line().await.unwrap().unwrap();
-        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let v = call(r#"{"op":"auth_sync","token":"tok-123","api_base":"https://gizlet.io","user_id":"u1","handle":"alice"}"#).await;
         assert_eq!(v["ok"], true);
         assert_eq!(v["signed_in"], true);
         assert_eq!(v["handle"], "alice");
 
-        wr.write_all(b"{\"op\":\"dashboard_token\"}\n")
-            .await
-            .unwrap();
-        let line = lines.next_line().await.unwrap().unwrap();
-        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(v["ok"], true);
-        assert_eq!(v["port"], 7780);
-        assert!(
-            v["url"]
-                .as_str()
-                .unwrap()
-                .starts_with("http://127.0.0.1:7780/auth/launch?token=")
-        );
+        // The old one-time dashboard token is gone.
+        let v = call(r#"{"op":"dashboard_token"}"#).await;
+        assert_eq!(v["ok"], false);
 
-        wr.write_all(b"{\"op\":\"auth_clear\"}\n").await.unwrap();
-        let line = lines.next_line().await.unwrap().unwrap();
-        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let v = call(r#"{"op":"hosts"}"#).await;
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["hosts"], serde_json::json!([]));
+
+        let v = call(r#"{"op":"host_start","gateway_id":"--takeover","net":1,"token":"t","api_base":"https://gizlet.io"}"#).await;
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["code"], "bad_request");
+
+        let v = call(r#"{"op":"host_start","gateway_id":"gw_abcdefghijkl","net":0,"token":"t","api_base":"https://gizlet.io"}"#).await;
+        assert_eq!(v["ok"], false);
+
+        let v = call(r#"{"op":"host_stop","gateway_id":"gw_abcdefghijkl"}"#).await;
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["stopped"], false);
+
+        let v = call(r#"{"op":"auth_clear"}"#).await;
         assert_eq!(v["ok"], true);
         assert_eq!(v["signed_in"], false);
 
+        drop(call);
         drop(wr);
         drop(lines);
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hosts_subscribe_streams_and_ends_when_the_client_leaves() {
+        let state = DaemonState::new(None, None);
+        let (client, server) = tokio::io::duplex(4096);
+        let srv_state = state.clone();
+        let srv = tokio::spawn(async move {
+            handle_connection(server, srv_state).await;
+        });
+        let (rd, mut wr) = tokio::io::split(client);
+        let mut lines = BufReader::new(rd).lines();
+        wr.write_all(b"{\"op\":\"hosts_subscribe\"}\n")
+            .await
+            .unwrap();
+        let first: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(first, serde_json::json!({ "hosts": [] }));
+        // Closing the client ends the stream even though nothing changed.
+        drop(wr);
+        drop(lines);
+        tokio::time::timeout(std::time::Duration::from_secs(5), srv)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

@@ -1,5 +1,14 @@
 //! `gizlet-lan` daemon & headless CLI (`serve`, `host`, `connect`, `version`).
+//!
+//! - `host`: hosts one Gateway on its own subnet `10.199.n.0/24` (`--net n`) with its own TUN,
+//!   UDP port (`51820 + n`) and 127.0.0.1 status page (`7779 + n`). Servers run it directly, one
+//!   process per Gateway.
+//! - `serve`: the privileged local daemon. Over IPC it connects a handheld to one Gateway
+//!   (client mode) and, on desktops, starts and stops one `host` process per hosted Gateway.
+//! - `connect`: headless client of one Gateway.
 
+mod host;
+mod hosts;
 mod ipc;
 mod state;
 #[cfg(feature = "dashboard")]
@@ -9,6 +18,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+use lan_core::protocol::LanNet;
 use tracing::{error, info};
 
 use crate::state::{AuthCredentials, DaemonState};
@@ -26,8 +36,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run as a local daemon serving Unix socket / Named Pipe IPC and (when compiled with
-    /// `dashboard` feature) the 127.0.0.1 shadcn Router Dashboard.
+    /// Run as the local daemon serving Unix socket / Named Pipe IPC: client mode for handhelds,
+    /// and one supervised `host` process per Gateway a desktop hosts.
     Serve {
         /// Unix domain socket path (Linux/macOS).
         #[cfg(unix)]
@@ -49,59 +59,59 @@ enum Command {
         #[arg(long)]
         allow_sid: Option<String>,
 
-        /// Localhost port for the embedded shadcn Router Dashboard (127.0.0.1 only).
-        #[arg(long, default_value_t = 7780)]
-        dashboard_port: u16,
-
-        /// Disable the HTTP Router Dashboard even if compiled in.
-        #[arg(long, default_value_t = false)]
-        no_dashboard: bool,
-
-        /// Disable launch-token auth on 127.0.0.1 dashboard (for SSH-tunneled VPS only).
-        #[arg(long, default_value_t = false)]
-        no_dashboard_auth: bool,
-
-        /// Fixed UDP port for Iroh direct listening (optional; defaults to OS-assigned).
-        #[arg(long, env = "GIZLET_LAN_UDP_PORT")]
-        udp_port: Option<u16>,
-
-        /// Explicit public socket addresses (`ip:port` or `[ipv6]:port`) to advertise alongside auto-detected ones.
-        #[arg(
-            long = "public-addr",
-            env = "GIZLET_LAN_PUBLIC_ADDRS",
-            value_delimiter = ','
-        )]
-        public_addrs: Vec<SocketAddr>,
-
-        /// Explicit path to verified `wintun.dll` on Windows.
+        /// Explicit path to verified `wintun.dll` on Windows (also passed to `host` processes).
         #[arg(long)]
         wintun_path: Option<PathBuf>,
 
-        /// Optional initial Gizlet API base URL (normally injected via IPC).
+        /// Optional initial Gizlet API base URL for client mode (normally sent over IPC).
         #[arg(long, env = "GIZLET_API_BASE")]
         api_base: Option<String>,
 
-        /// Optional initial Gizlet bearer token (normally injected via IPC; never written to disk).
+        /// Optional initial Gizlet bearer token for client mode (normally sent over IPC; never
+        /// written to disk).
         #[arg(long, env = "GIZLET_TOKEN")]
         token: Option<String>,
+
+        /// Accepted for older launchers and service units and ignored: `serve` has no web page
+        /// any more; each `host` process serves its own status page.
+        #[arg(long, hide = true)]
+        dashboard_port: Option<u16>,
+        #[arg(long, hide = true)]
+        no_dashboard: bool,
+        #[arg(long, hide = true)]
+        no_dashboard_auth: bool,
+        #[arg(long, hide = true)]
+        udp_port: Option<u16>,
+        #[arg(long = "public-addr", hide = true, value_delimiter = ',')]
+        public_addrs: Vec<SocketAddr>,
     },
 
-    /// Headless VPS / Docker single-Gateway Host mode.
+    /// Host one Gateway (servers run one `host` per Gateway; desktops start it through `serve`).
     Host {
         #[arg(long, env = "GIZLET_GATEWAY_ID")]
         gateway_id: String,
 
+        /// Subnet number n: the LAN is 10.199.n.0/24 and this computer is 10.199.n.1.
+        #[arg(
+            long,
+            env = "GIZLET_LAN_NET",
+            default_value_t = LanNet::DEFAULT_HOST.n(),
+            value_parser = clap::value_parser!(u8).range(1..=255)
+        )]
+        net: u8,
+
         #[arg(long, env = "GIZLET_API_BASE", default_value = "https://gizlet.io")]
         api_base: String,
 
-        #[arg(long, env = "GIZLET_TOKEN")]
+        #[arg(long, env = "GIZLET_TOKEN", hide_env_values = true)]
         token: String,
 
         #[arg(long, env = "GIZLET_LAN_HOSTNAME")]
         hostname: Option<String>,
 
-        #[arg(long, env = "GIZLET_LAN_UDP_PORT", default_value_t = 51821)]
-        udp_port: u16,
+        /// UDP port handhelds connect to (default 51820 + n).
+        #[arg(long, env = "GIZLET_LAN_UDP_PORT")]
+        udp_port: Option<u16>,
 
         #[arg(
             long = "public-addr",
@@ -110,15 +120,20 @@ enum Command {
         )]
         public_addrs: Vec<SocketAddr>,
 
+        /// Take the Gateway over from another computer that is hosting it.
         #[arg(long, default_value_t = false)]
         takeover: bool,
 
-        /// Optional local dashboard port on 127.0.0.1 (0 disables).
-        #[arg(long, env = "GIZLET_LAN_DASHBOARD_PORT", default_value_t = 7780)]
-        dashboard_port: u16,
+        /// Port of the 127.0.0.1 status page (default 7779 + n; 0 turns it off).
+        #[arg(long, env = "GIZLET_LAN_DASHBOARD_PORT")]
+        dashboard_port: Option<u16>,
 
         #[arg(long)]
         wintun_path: Option<PathBuf>,
+
+        /// Started by `serve`: report state as JSON lines on stdout and stop when stdin closes.
+        #[arg(long, hide = true, default_value_t = false)]
+        supervised: bool,
     },
 
     /// Headless Client mode (connects directly to one Gateway).
@@ -129,7 +144,7 @@ enum Command {
         #[arg(long, env = "GIZLET_API_BASE", default_value = "https://gizlet.io")]
         api_base: String,
 
-        #[arg(long, env = "GIZLET_TOKEN")]
+        #[arg(long, env = "GIZLET_TOKEN", hide_env_values = true)]
         token: String,
 
         #[arg(long, env = "GIZLET_LAN_HOSTNAME")]
@@ -148,7 +163,9 @@ enum Command {
 
 #[tokio::main]
 async fn main() {
+    // Logs go to stderr: a supervised `host` reports its state on stdout.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info,iroh=warn,noq=warn".into()),
@@ -175,14 +192,14 @@ async fn main() {
             pipe,
             #[cfg(windows)]
             allow_sid,
-            dashboard_port,
-            no_dashboard,
-            no_dashboard_auth,
-            udp_port,
-            public_addrs,
             wintun_path,
             api_base,
             token,
+            dashboard_port: _,
+            no_dashboard: _,
+            no_dashboard_auth: _,
+            udp_port: _,
+            public_addrs: _,
         } => {
             let initial_auth = match (api_base, token) {
                 (Some(base), Some(tok)) => Some(AuthCredentials {
@@ -193,27 +210,7 @@ async fn main() {
                 }),
                 _ => None,
             };
-            let state = DaemonState::new(
-                dashboard_port,
-                udp_port,
-                public_addrs,
-                wintun_path,
-                initial_auth,
-            );
-
-            #[cfg(feature = "dashboard")]
-            if !no_dashboard {
-                let st_web = state.clone();
-                tokio::spawn(async move {
-                    if let Err(e) =
-                        web::serve_dashboard(dashboard_port, !no_dashboard_auth, st_web).await
-                    {
-                        error!("dashboard server failed: {e}");
-                    }
-                });
-            }
-            #[cfg(not(feature = "dashboard"))]
-            let _ = (no_dashboard, no_dashboard_auth);
+            let state = DaemonState::new(wintun_path, initial_auth);
 
             let st_ipc = state.clone();
             let ipc_task = tokio::spawn(async move {
@@ -230,10 +227,12 @@ async fn main() {
             wait_for_shutdown().await;
             info!("shutting down gizlet-lan daemon");
             ipc_task.abort();
+            state.hosts.stop_all().await;
             state.stop_tunnel().await;
         }
         Command::Host {
             gateway_id,
+            net,
             api_base,
             token,
             hostname,
@@ -242,39 +241,29 @@ async fn main() {
             takeover,
             dashboard_port,
             wintun_path,
+            supervised,
         } => {
-            let state = DaemonState::new(
-                dashboard_port,
-                Some(udp_port),
+            let net = LanNet::for_host(net).unwrap_or(LanNet::DEFAULT_HOST);
+            let status_port = match dashboard_port {
+                Some(0) => None,
+                Some(port) => Some(port),
+                None => Some(net.default_status_port()),
+            };
+            let code = host::run(host::HostArgs {
+                gateway_id,
+                net,
+                api_base,
+                token,
+                hostname,
+                udp_port: udp_port.unwrap_or(net.default_udp_port()),
+                status_port,
                 public_addrs,
+                takeover,
                 wintun_path,
-                Some(AuthCredentials {
-                    token,
-                    api_base,
-                    user_id: None,
-                    handle: None,
-                }),
-            );
-            #[cfg(feature = "dashboard")]
-            if dashboard_port > 0 {
-                let st_web = state.clone();
-                let launch = state.mint_launch_token().await;
-                info!(
-                    url = format!("http://127.0.0.1:{dashboard_port}/auth/launch?token={launch}"),
-                    "Router Dashboard one-time URL (127.0.0.1 only)"
-                );
-                tokio::spawn(async move {
-                    if let Err(e) = web::serve_dashboard(dashboard_port, true, st_web).await {
-                        error!("dashboard server failed: {e}");
-                    }
-                });
-            }
-            if let Err(e) = state.start_host_mode(gateway_id, hostname, takeover).await {
-                error!("failed to start Gateway Host: {e}");
-                std::process::exit(1);
-            }
-            wait_for_shutdown().await;
-            state.stop_tunnel().await;
+                supervised,
+            })
+            .await;
+            std::process::exit(code);
         }
         Command::Connect {
             gateway_id,
@@ -285,9 +274,6 @@ async fn main() {
             wintun_path,
         } => {
             let state = DaemonState::new(
-                0,
-                None,
-                vec![],
                 wintun_path,
                 Some(AuthCredentials {
                     token: token.clone(),
@@ -309,7 +295,7 @@ async fn main() {
     }
 }
 
-async fn wait_for_shutdown() {
+pub(crate) async fn wait_for_shutdown() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

@@ -2,7 +2,7 @@
 
 use std::net::Ipv4Addr;
 
-use crate::protocol::{BCAST_IPV4, LAN_MTU};
+use crate::protocol::{LAN_MTU, LanNet};
 
 pub const PROTO_ICMP: u8 = 1;
 pub const PROTO_TCP: u8 = 6;
@@ -75,18 +75,13 @@ pub fn transport_ports(hdr: &Ipv4Header, pkt: &[u8]) -> Option<(u16, u16)> {
     Some((sport, dport))
 }
 
-/// True for any unicast address inside `10.199.0.1..=254`.
-pub fn is_lan_unicast(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    o[0] == 10 && o[1] == 199 && o[2] == 0 && (1..=254).contains(&o[3])
-}
-
-/// True for UDP broadcast packets (`10.199.0.255` or `255.255.255.255`) excluding DHCP/NetBIOS.
-pub fn is_lan_broadcast(hdr: &Ipv4Header, pkt: &[u8]) -> bool {
+/// True for UDP broadcast packets on `net` (`10.199.n.255` or `255.255.255.255`) excluding
+/// DHCP/NetBIOS.
+pub fn is_lan_broadcast(net: LanNet, hdr: &Ipv4Header, pkt: &[u8]) -> bool {
     if hdr.proto != PROTO_UDP {
         return false;
     }
-    if hdr.dst != BCAST_IPV4 && hdr.dst != Ipv4Addr::BROADCAST {
+    if hdr.dst != net.broadcast() && hdr.dst != Ipv4Addr::BROADCAST {
         return false;
     }
     if let Some((sport, dport)) = transport_ports(hdr, pkt)
@@ -110,9 +105,10 @@ pub fn is_discovery_multicast(hdr: &Ipv4Header, pkt: &[u8]) -> bool {
         || (hdr.dst == SSDP_ADDR && dport == SSDP_PORT)
 }
 
-/// True for any broadcast or discovery multicast packet replicated by the Gateway star router.
-pub fn is_replicated_discovery(hdr: &Ipv4Header, pkt: &[u8]) -> bool {
-    is_lan_broadcast(hdr, pkt) || is_discovery_multicast(hdr, pkt)
+/// True for any broadcast or discovery multicast packet on `net` replicated by the Gateway star
+/// router.
+pub fn is_replicated_discovery(net: LanNet, hdr: &Ipv4Header, pkt: &[u8]) -> bool {
+    is_lan_broadcast(net, hdr, pkt) || is_discovery_multicast(hdr, pkt)
 }
 
 /// Client-side ingress port protection on shared Gateways (`Assigned.shared == true`):
@@ -317,20 +313,21 @@ mod tests {
 
     #[test]
     fn broadcast_rewrite_preserves_valid_checksums() {
+        let net = LanNet::new(3);
         let mut pkt = build_udp_ipv4(
-            Ipv4Addr::new(10, 199, 0, 1),
+            net.gateway(),
             4445,
-            BCAST_IPV4,
+            net.broadcast(),
             4445,
             b"[MOTD]RustCraft[/MOTD][AD]25565[/AD]",
         )
         .unwrap();
         let hdr = parse_ipv4(&pkt).unwrap();
-        assert!(is_lan_broadcast(&hdr, &pkt));
+        assert!(is_lan_broadcast(net, &hdr, &pkt));
 
-        assert!(rewrite_dst_ipv4(&mut pkt, Ipv4Addr::new(10, 199, 0, 2)));
+        assert!(rewrite_dst_ipv4(&mut pkt, net.host(2)));
         let hdr2 = parse_ipv4(&pkt).unwrap();
-        assert_eq!(hdr2.dst, Ipv4Addr::new(10, 199, 0, 2));
+        assert_eq!(hdr2.dst, Ipv4Addr::new(10, 199, 3, 2));
         // IPv4 header checksum verifies to 0 when summed with itself.
         assert_eq!(internet_checksum(&pkt[..20]), 0);
     }
@@ -345,7 +342,11 @@ mod tests {
             b"dhcp",
         )
         .unwrap();
-        assert!(!is_lan_broadcast(&parse_ipv4(&dhcp).unwrap(), &dhcp));
+        assert!(!is_lan_broadcast(
+            LanNet::new(0),
+            &parse_ipv4(&dhcp).unwrap(),
+            &dhcp
+        ));
 
         let mc = build_udp_ipv4(
             Ipv4Addr::new(10, 199, 0, 1),
@@ -356,5 +357,22 @@ mod tests {
         )
         .unwrap();
         assert!(is_discovery_multicast(&parse_ipv4(&mc).unwrap(), &mc));
+    }
+
+    #[test]
+    fn broadcasts_belong_to_their_own_subnet() {
+        let one = LanNet::new(1);
+        let two = LanNet::new(2);
+        let to_two = build_udp_ipv4(two.host(7), 55435, two.broadcast(), 55435, b"ra").unwrap();
+        let hdr = parse_ipv4(&to_two).unwrap();
+        assert!(is_lan_broadcast(two, &hdr, &to_two));
+        assert!(!is_lan_broadcast(one, &hdr, &to_two));
+        assert!(!is_replicated_discovery(one, &hdr, &to_two));
+
+        let limited =
+            build_udp_ipv4(one.host(9), 55435, Ipv4Addr::BROADCAST, 55435, b"ra").unwrap();
+        let hdr = parse_ipv4(&limited).unwrap();
+        assert!(is_lan_broadcast(one, &hdr, &limited));
+        assert!(is_lan_broadcast(two, &hdr, &limited));
     }
 }

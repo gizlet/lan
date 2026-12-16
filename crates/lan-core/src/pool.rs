@@ -1,23 +1,27 @@
-//! Connection-state-only IPv4 pool (`10.199.0.2..=254`) and per-connection broadcast rate limiter.
+//! Connection-state-only IPv4 pool (`10.199.n.2..=254`) and per-connection broadcast rate limiter.
 
 use std::net::Ipv4Addr;
 use std::time::Instant;
 
-/// Pure in-memory slot allocator for `10.199.0.2..=254`. No device IDs, no persistent leases.
+use crate::protocol::LanNet;
+
+/// Pure in-memory slot allocator for `10.199.n.2..=254`. No device IDs, no persistent leases.
 #[derive(Debug)]
 pub struct Ipv4Pool {
+    net: LanNet,
     used: [bool; 256],
     active: usize,
     max_devices: usize,
 }
 
 impl Ipv4Pool {
-    pub fn new(max_devices: usize) -> Self {
+    pub fn new(net: LanNet, max_devices: usize) -> Self {
         let mut used = [false; 256];
         used[0] = true; // network
-        used[1] = true; // gateway host 10.199.0.1
+        used[1] = true; // gateway host 10.199.n.1
         used[255] = true; // broadcast
         Self {
+            net,
             used,
             active: 0,
             max_devices: max_devices.clamp(1, 253),
@@ -36,7 +40,7 @@ impl Ipv4Pool {
         self.active
     }
 
-    /// Allocate the lowest free IPv4 slot in `10.199.0.2..=254`, respecting `max_devices`.
+    /// Allocate the lowest free IPv4 slot in `10.199.n.2..=254`, respecting `max_devices`.
     pub fn allocate(&mut self) -> Option<Ipv4Addr> {
         if self.active >= self.max_devices {
             return None;
@@ -45,7 +49,7 @@ impl Ipv4Pool {
             if !self.used[host as usize] {
                 self.used[host as usize] = true;
                 self.active += 1;
-                return Some(Ipv4Addr::new(10, 199, 0, host));
+                return Some(self.net.host(host));
             }
         }
         None
@@ -54,7 +58,7 @@ impl Ipv4Pool {
     /// Immediately release a slot on disconnect or kick so the next connection reuses it.
     pub fn release(&mut self, ip: Ipv4Addr) {
         let o = ip.octets();
-        if o[0] == 10 && o[1] == 199 && o[2] == 0 && (2..=254).contains(&o[3]) {
+        if self.net.contains(ip) && (2..=254).contains(&o[3]) {
             let idx = o[3] as usize;
             if self.used[idx] {
                 self.used[idx] = false;
@@ -103,16 +107,20 @@ mod tests {
 
     #[test]
     fn pool_allocates_releases_and_enforces_cap() {
-        let mut pool = Ipv4Pool::new(2);
+        let mut pool = Ipv4Pool::new(LanNet::new(4), 2);
         let a = pool.allocate().unwrap();
         let b = pool.allocate().unwrap();
-        assert_eq!(a, Ipv4Addr::new(10, 199, 0, 2));
-        assert_eq!(b, Ipv4Addr::new(10, 199, 0, 3));
+        assert_eq!(a, Ipv4Addr::new(10, 199, 4, 2));
+        assert_eq!(b, Ipv4Addr::new(10, 199, 4, 3));
         assert_eq!(pool.allocate(), None);
+
+        // Addresses of another subnet are not this pool's to release.
+        pool.release(Ipv4Addr::new(10, 199, 5, 2));
+        assert_eq!(pool.active_count(), 2);
 
         pool.release(a);
         assert_eq!(pool.active_count(), 1);
-        assert_eq!(pool.allocate(), Some(Ipv4Addr::new(10, 199, 0, 2)));
+        assert_eq!(pool.allocate(), Some(Ipv4Addr::new(10, 199, 4, 2)));
     }
 
     #[test]

@@ -14,12 +14,10 @@ dashboard = ["dep:axum", "dep:futures-util"]
 axum = { version = "0.8", features = ["ws"], optional = true }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = { version = "0.3", optional = true }
-hex = "0.4"
 lan-core = { path = "../lan-core" }
-rand = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "io-std", "process", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

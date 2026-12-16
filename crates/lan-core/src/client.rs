@@ -24,7 +24,7 @@ use crate::ipv4::{
     should_drop_shared_ingress, transport_ports,
 };
 use crate::protocol::{
-    ALPN, ClientMsg, GW_IPV4, LAN_MTU, PeerInfo, ServerMsg, read_frame, sanitize_hostname,
+    ALPN, ClientMsg, LAN_MTU, LanNet, PeerInfo, ServerMsg, read_frame, sanitize_hostname,
     valid_lan_key, write_frame,
 };
 use crate::tun::{TunConfig, TunDevice};
@@ -130,7 +130,6 @@ pub async fn start_client(
     let init = ClientSnapshot {
         state: "connecting".into(),
         gateway_id: cfg.gateway_id.clone(),
-        gw_ipv4: GW_IPV4.to_string(),
         mtu: LAN_MTU,
         ..Default::default()
     };
@@ -381,7 +380,7 @@ async fn run_single_session(
         return SessionEnd::Disconnected(format!("hello write failed: {e}"));
     }
 
-    let (local_ip, gw_ip, mtu, shared) = match tokio::time::timeout(
+    let (local_ip, net, gw_ip, mtu, shared) = match tokio::time::timeout(
         Duration::from_secs(10),
         read_frame::<_, ServerMsg>(&mut recv),
     )
@@ -393,14 +392,11 @@ async fn run_single_session(
             mtu,
             shared,
         })) => {
-            let ip: Ipv4Addr = match ipv4.split('/').next().and_then(|s| s.parse().ok()) {
-                Some(ip) => ip,
-                None => {
-                    ep.close().await;
-                    return SessionEnd::Disconnected("invalid assigned ipv4".into());
-                }
+            let Some((ip, net)) = parse_assignment(&ipv4, &gw_ipv4) else {
+                ep.close().await;
+                return SessionEnd::Disconnected("invalid assigned ipv4".into());
             };
-            (ip, gw_ipv4, mtu, shared)
+            (ip, net, gw_ipv4, mtu, shared)
         }
         Ok(Ok(ServerMsg::Kick { reason })) => {
             ep.close().await;
@@ -421,6 +417,7 @@ async fn run_single_session(
             ipv4: local_ip,
             mtu,
             wintun_path: cfg.wintun_path.clone(),
+            name: None,
         }) {
             Ok(t) => Arc::new(t),
             Err(e) => {
@@ -606,7 +603,7 @@ async fn run_single_session(
                     }
 
                     // macOS utun is IFF_POINTOPOINT and drops broadcast packets; rewrite to local unicast.
-                    if cfg!(target_os = "macos") && is_lan_broadcast(&hdr, &pkt) {
+                    if cfg!(target_os = "macos") && is_lan_broadcast(net, &hdr, &pkt) {
                         let mut rewritten = pkt.to_vec();
                         if rewrite_dst_ipv4(&mut rewritten, local_ip) {
                             let _ = tun_write.send(&rewritten).await;
@@ -676,6 +673,16 @@ async fn run_single_session(
     end
 }
 
+/// Validates the Gateway's `Assigned` addresses: both must be distinct unicast addresses of one
+/// `10.199.n.0/24` subnet, so a hostile Gateway cannot route the device's home network or the
+/// internet into the tunnel. Returns the device's address and the subnet.
+fn parse_assignment(ipv4: &str, gw_ipv4: &str) -> Option<(Ipv4Addr, LanNet)> {
+    let ip: Ipv4Addr = ipv4.split('/').next()?.parse().ok()?;
+    let gw: Ipv4Addr = gw_ipv4.parse().ok()?;
+    let net = LanNet::containing(ip)?;
+    (net.is_unicast(ip) && net.is_unicast(gw) && ip != gw).then_some((ip, net))
+}
+
 fn classify_conn_end(conn: &Connection, fallback: String) -> SessionEnd {
     if let Some(iroh::endpoint::ConnectionError::ApplicationClosed(ac)) = conn.close_reason()
         && ac.error_code.into_inner() == 1
@@ -705,4 +712,27 @@ fn describe_client_path(conn: &Connection) -> (String, Option<u32>) {
         _ => "p2p",
     };
     (label.to_string(), rtt_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assignments_must_stay_inside_one_virtual_subnet() {
+        assert_eq!(
+            parse_assignment("10.199.2.5/24", "10.199.2.1"),
+            Some((Ipv4Addr::new(10, 199, 2, 5), LanNet::new(2)))
+        );
+        // gizlet-lan 0.1 hosts all used 10.199.0.0/24.
+        assert_eq!(
+            parse_assignment("10.199.0.3/24", "10.199.0.1"),
+            Some((Ipv4Addr::new(10, 199, 0, 3), LanNet::new(0)))
+        );
+        assert_eq!(parse_assignment("10.199.2.5/24", "10.199.3.1"), None);
+        assert_eq!(parse_assignment("192.168.1.5/24", "192.168.1.1"), None);
+        assert_eq!(parse_assignment("10.199.2.255/24", "10.199.2.1"), None);
+        assert_eq!(parse_assignment("10.199.2.1/24", "10.199.2.1"), None);
+        assert_eq!(parse_assignment("garbage", "10.199.2.1"), None);
+    }
 }
