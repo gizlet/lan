@@ -238,7 +238,11 @@ pub struct LocalAddrs {
 }
 
 impl LocalAddrs {
+    /// How often an unknown address may read the interfaces again.
     const MIN_REFRESH: Duration = Duration::from_secs(2);
+    /// How long a known address is trusted before the interfaces are read again: one this
+    /// computer gave up may by then belong to another device on the network.
+    const MAX_AGE: Duration = Duration::from_secs(5);
 
     pub fn with_addrs(addrs: impl IntoIterator<Item = IpAddr>) -> Self {
         Self {
@@ -259,16 +263,14 @@ impl LocalAddrs {
         self.refreshed = Some(now);
     }
 
-    /// Whether `ip` belongs to this computer, refreshing the list first when `ip` is unknown and
-    /// the list is older than a couple of seconds.
+    /// Whether `ip` belongs to this computer. The list is read again when it is older than a few
+    /// seconds, and for an unknown address when it is older than a couple of seconds.
     pub fn is_local(&mut self, ip: IpAddr, now: Instant) -> bool {
-        if self.addrs.contains(&ip) {
+        let age = self.refreshed.map(|t| now.saturating_duration_since(t));
+        if self.addrs.contains(&ip) && age.is_some_and(|a| a < Self::MAX_AGE) {
             return true;
         }
-        let stale = self
-            .refreshed
-            .is_none_or(|t| now.saturating_duration_since(t) >= Self::MIN_REFRESH);
-        if stale {
+        if age.is_none_or(|a| a >= Self::MIN_REFRESH) {
             self.refresh(now);
         }
         self.addrs.contains(&ip)
@@ -398,6 +400,21 @@ impl Drop for DiscoveryReflector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_addresses_expire() {
+        // 192.0.2.77 (TEST-NET-1) is on no interface of the computer running the test.
+        let gone = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77));
+        let start = Instant::now();
+        let mut local = LocalAddrs::with_addrs([gone]);
+        assert!(local.is_local(gone, start + Duration::from_secs(1)));
+        // Once the list is old, the address must be on an interface again to count.
+        assert!(!local.is_local(gone, start + LocalAddrs::MAX_AGE + Duration::from_secs(1)));
+        assert!(local.is_local(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            start + LocalAddrs::MAX_AGE + Duration::from_secs(2)
+        ));
+    }
 
     #[test]
     fn direct_reachability_filters_virtual_and_loopback_and_classifies_lan_only() {

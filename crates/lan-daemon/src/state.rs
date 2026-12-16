@@ -228,27 +228,35 @@ impl DaemonState {
         .await
         .map_err(|e| e.to_string())?;
 
-        let mut rx = handle.subscribe();
+        let rx = handle.subscribe();
         let initial = client_to_daemon_status(Some(&creds), &rx.borrow());
         let _ = self.status_tx.send(initial.clone());
-
-        let me = self.clone();
-        let forwarder = tokio::spawn(async move {
-            loop {
-                if rx.changed().await.is_err() {
-                    break;
-                }
-                let snap = rx.borrow().clone();
-                let cur_auth = me.auth.read().await.clone();
-                let next = client_to_daemon_status(cur_auth.as_ref(), &snap);
-                let _ = me.status_tx.send(next);
-            }
-        });
+        let forwarder = self.forward_client_status(rx);
 
         *self.tunnel.lock().await = ActiveTunnel::Client { handle, forwarder };
         self.client_on
             .store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(initial)
+    }
+
+    /// Passes the client's state on to `status` subscribers until the client task ends (kicked,
+    /// refused for good, or stopped). Ending on its own drops its TUN, so this computer is no
+    /// longer a client and may host.
+    fn forward_client_status(
+        self: &Arc<Self>,
+        mut rx: watch::Receiver<ClientSnapshot>,
+    ) -> tokio::task::JoinHandle<()> {
+        let me = self.clone();
+        tokio::spawn(async move {
+            while rx.changed().await.is_ok() {
+                let snap = rx.borrow().clone();
+                let cur_auth = me.auth.read().await.clone();
+                let next = client_to_daemon_status(cur_auth.as_ref(), &snap);
+                let _ = me.status_tx.send(next);
+            }
+            me.client_on
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        })
     }
 
     pub async fn ping(&self) -> Result<u32, String> {
@@ -401,6 +409,21 @@ mod tests {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         drop(teardown);
         waiting.await.unwrap().unwrap();
+
+        // A client that ends on its own (kicked, or refused for good) lets this computer host.
+        state.hosts.stop("gw_lan_dddddddd");
+        state
+            .client_on
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (snapshots, rx) = watch::channel(ClientSnapshot::default());
+        let forwarder = state.forward_client_status(rx);
+        drop(snapshots);
+        forwarder.await.unwrap();
+        assert!(!state.client_on.load(std::sync::atomic::Ordering::SeqCst));
+        state
+            .start_host(1, request("gw_lan_eeeeeeee", 5))
+            .await
+            .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
