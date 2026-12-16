@@ -205,7 +205,10 @@ jobs:
       !cancelled() && needs.web.result == 'success' && (
         needs.start.outputs.run == 'true'
         || (needs.start.result == 'skipped' && github.event_name != 'issue_comment'))
-    runs-on: macos-26
+    # GitHub's Apple silicon image. When that pool has no capacity, the repository variable
+    # MACOS_RUNNER names another hosted image (macos-15-intel builds the same universal binary,
+    # cross-compiling the arm64 half).
+    runs-on: ${{ vars.MACOS_RUNNER || 'macos-26' }}
     timeout-minutes: 35
     permissions:
       contents: read
