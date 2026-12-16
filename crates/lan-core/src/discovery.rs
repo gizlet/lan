@@ -30,13 +30,14 @@ use crate::protocol::{LanNet, is_virtual_lan_addr};
 
 const MAX_ADVERTISED_ADDRS: usize = 16;
 
-/// Source port a gizlet-lan process on `10.199.n.0/24` delivers remote announcements from:
-/// `31800 + n` (31800–32055, outside the ephemeral port ranges of Linux, macOS and Windows).
-/// Every gizlet-lan process on the computer drops announcements from this range, so one LAN's
+/// Start of the source-port range gizlet-lan processes deliver remote announcements from:
+/// the process on `10.199.n.0/24` uses `31800 + n`, or another free port of 31800–32055 (outside
+/// the ephemeral port ranges of Linux, macOS and Windows) when that one is taken. Every
+/// gizlet-lan process on the computer drops announcements from this range, so one LAN's
 /// announcements, once delivered to this computer, are never forwarded into another LAN.
 pub const REFLECTOR_PORT_BASE: u16 = 31800;
 
-/// The reflector source port for `net`.
+/// The preferred reflector source port for `net`.
 pub const fn reflector_port(net: LanNet) -> u16 {
     REFLECTOR_PORT_BASE + net.n() as u16
 }
@@ -200,23 +201,32 @@ fn bind_multicast_listener(group: Ipv4Addr, port: u16) -> std::io::Result<UdpSoc
     UdpSocket::from_std(std_sock)
 }
 
-/// Bind the socket that delivers remote announcements to programs on this computer: source port
-/// [`reflector_port`] (an ephemeral port if that is taken), multicast loopback on, TTL 0 so the
-/// packets never leave this computer.
+/// Bind the socket that delivers remote announcements to programs on this computer, with
+/// multicast loopback on and TTL 0 so the packets never leave this computer.
+///
+/// Its source port must lie in the reflector range, which every gizlet-lan process on the
+/// computer refuses to forward: [`reflector_port`] first, then any other free port of the range.
+/// When the whole range is taken there is no local delivery at all, rather than deliveries other
+/// hosts would forward into their LANs.
 fn bind_inject_socket(net: Option<LanNet>) -> std::io::Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_nonblocking(true)?;
     sock.set_multicast_loop_v4(true)?;
     sock.set_multicast_ttl_v4(0)?;
-    let preferred = net.map(reflector_port).unwrap_or(0);
-    if sock
-        .bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, preferred).into())
-        .is_err()
-    {
-        sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into())?;
+    let preferred = net.map(reflector_port).unwrap_or(REFLECTOR_PORT_BASE);
+    let candidates = std::iter::once(preferred)
+        .chain((REFLECTOR_PORT_BASE..=REFLECTOR_PORT_BASE + 255).filter(|p| *p != preferred));
+    let mut last_err = None;
+    for port in candidates {
+        match sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into()) {
+            Ok(()) => {
+                let std_sock: std::net::UdpSocket = sock.into();
+                return UdpSocket::from_std(std_sock);
+            }
+            Err(e) => last_err = Some(e),
+        }
     }
-    let std_sock: std::net::UdpSocket = sock.into();
-    UdpSocket::from_std(std_sock)
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("no free reflector port")))
 }
 
 /// This computer's own interface addresses, refreshed when an unknown source shows up (at most
@@ -467,6 +477,29 @@ mod tests {
         ));
         assert_eq!(reflector_port(LanNet::new(0)), 31800);
         assert_eq!(reflector_port(LanNet::new(255)), 32055);
+    }
+
+    #[tokio::test]
+    async fn deliveries_always_come_from_the_reflector_range() {
+        let net = LanNet::new(9);
+        // Another program holds this LAN's preferred port.
+        let squatter = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, reflector_port(net)));
+        let sock = bind_inject_socket(Some(net)).unwrap();
+        let port = sock.local_addr().unwrap().port();
+        assert!(
+            is_reflector_port(port),
+            "delivery port {port} outside the range"
+        );
+        if squatter.is_ok() {
+            assert_ne!(port, reflector_port(net));
+        }
+        // Whatever port it got, other hosts refuse to forward its deliveries.
+        let mut local = LocalAddrs::with_addrs([IpAddr::V4(Ipv4Addr::new(192, 168, 1, 23))]);
+        assert!(!should_forward_announcement(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 23)), port),
+            &mut local,
+            Instant::now()
+        ));
     }
 
     #[test]
