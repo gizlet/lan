@@ -65,7 +65,7 @@ pub struct HostEntry {
 }
 
 impl HostEntry {
-    fn is_live(&self) -> bool {
+    pub(crate) fn is_live(&self) -> bool {
         matches!(self.state.as_str(), "starting" | "running" | "stopping")
     }
 }
@@ -88,7 +88,7 @@ pub struct StartError {
 }
 
 impl StartError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -154,6 +154,11 @@ impl Supervisor {
 
     pub fn subscribe(&self) -> watch::Receiver<Vec<HostEntry>> {
         self.tx.subscribe()
+    }
+
+    /// Whether any host is starting, running or stopping.
+    pub fn any_live(&self) -> bool {
+        self.tx.borrow().iter().any(HostEntry::is_live)
     }
 
     fn publish(&self, slots: &BTreeMap<String, Slot>) {
@@ -535,10 +540,10 @@ fn validate(mut req: HostStart) -> Result<HostStart, StartError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn request(gateway_id: &str, net: u8) -> HostStart {
+    pub(crate) fn request(gateway_id: &str, net: u8) -> HostStart {
         HostStart {
             gateway_id: gateway_id.into(),
             net,
@@ -570,7 +575,7 @@ mod tests {
     /// A stand-in host: a shell script that reports `running` (or fails for one Gateway), then
     /// waits for stdin to close like a supervised `gizlet-lan host`.
     #[cfg(unix)]
-    fn fake_host(dir: &std::path::Path) -> PathBuf {
+    pub(crate) fn fake_host(dir: &std::path::Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("fake-gizlet-lan");
         std::fs::write(

@@ -13,7 +13,7 @@ use lan_core::protocol::{LAN_MTU, PeerInfo};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock, watch};
 
-use crate::hosts::Supervisor;
+use crate::hosts::{HostEntry, HostStart, StartError, Supervisor};
 
 #[derive(Debug, Clone)]
 pub struct AuthCredentials {
@@ -73,24 +73,52 @@ pub struct DaemonState {
     pub hosts: Arc<Supervisor>,
     auth: RwLock<Option<AuthCredentials>>,
     tunnel: Mutex<ActiveTunnel>,
+    /// Held while a host or the client tunnel starts. A computer hosts LANs or is in one as a
+    /// client, never both: each would install its own route for a `10.199.n.0/24`, and the
+    /// traffic of one of them would go to the wrong TUN.
+    role: Mutex<()>,
+    client_on: std::sync::atomic::AtomicBool,
     status_tx: watch::Sender<DaemonStatus>,
     status_rx: watch::Receiver<DaemonStatus>,
 }
 
 impl DaemonState {
     pub fn new(wintun_path: Option<PathBuf>, initial_auth: Option<AuthCredentials>) -> Arc<Self> {
+        let hosts = Supervisor::new(wintun_path.clone());
+        Self::with_supervisor(wintun_path, initial_auth, hosts)
+    }
+
+    fn with_supervisor(
+        wintun_path: Option<PathBuf>,
+        initial_auth: Option<AuthCredentials>,
+        hosts: Arc<Supervisor>,
+    ) -> Arc<Self> {
         let default_hostname = detect_hostname();
         let init = make_idle_status(initial_auth.as_ref());
         let (status_tx, status_rx) = watch::channel(init);
         Arc::new(Self {
-            hosts: Supervisor::new(wintun_path.clone()),
+            hosts,
             wintun_path,
             default_hostname,
             auth: RwLock::new(initial_auth),
             tunnel: Mutex::new(ActiveTunnel::Idle),
+            role: Mutex::new(()),
+            client_on: std::sync::atomic::AtomicBool::new(false),
             status_tx,
             status_rx,
         })
+    }
+
+    /// Starts hosting for IPC connection `owner`, unless this computer is in a LAN as a client.
+    pub async fn start_host(&self, owner: u64, req: HostStart) -> Result<HostEntry, StartError> {
+        let _role = self.role.lock().await;
+        if self.client_on.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(StartError::new(
+                "client_active",
+                "this computer is in a LAN as a client; disconnect before hosting",
+            ));
+        }
+        self.hosts.start(owner, req).await
     }
 
     pub fn status(&self) -> DaemonStatus {
@@ -120,6 +148,8 @@ impl DaemonState {
     pub async fn stop_tunnel(&self) -> DaemonStatus {
         let prev = {
             let mut guard = self.tunnel.lock().await;
+            self.client_on
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             std::mem::replace(&mut *guard, ActiveTunnel::Idle)
         };
         if let ActiveTunnel::Client { handle, forwarder } = prev {
@@ -165,6 +195,12 @@ impl DaemonState {
         };
         let api = GizletApi::new(&creds.api_base).map_err(|e| e.to_string())?;
 
+        let _role = self.role.lock().await;
+        if self.hosts.any_live() {
+            return Err(
+                "this computer hosts a LAN; a computer that hosts does not join one".to_string(),
+            );
+        }
         // A device is in one Gateway at a time.
         self.stop_tunnel().await;
 
@@ -203,6 +239,8 @@ impl DaemonState {
         });
 
         *self.tunnel.lock().await = ActiveTunnel::Client { handle, forwarder };
+        self.client_on
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(initial)
     }
 
@@ -288,4 +326,56 @@ pub(crate) fn detect_hostname() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "gizlet-host".to_string())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::hosts::tests::{fake_host, request};
+
+    #[tokio::test]
+    async fn a_computer_hosts_or_joins_a_lan_never_both() {
+        let dir = std::env::temp_dir().join(format!("gizlet-lan-role-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = DaemonState::with_supervisor(
+            None,
+            None,
+            Supervisor::with_program(fake_host(&dir), None),
+        );
+
+        // Hosting first: joining a LAN as a client is refused before anything is set up.
+        state
+            .start_host(1, request("gw_lan_aaaaaaaa", 1))
+            .await
+            .unwrap();
+        let refused = state
+            .start_client_mode(
+                "gw_lan_bbbbbbbb".into(),
+                Some("https://gizlet.io".into()),
+                Some("tok".into()),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.contains("hosts a LAN"), "{refused}");
+        assert!(!state.client_on.load(std::sync::atomic::Ordering::SeqCst));
+
+        // In a LAN as a client first: hosting is refused until it disconnects.
+        state.hosts.stop("gw_lan_aaaaaaaa");
+        state
+            .client_on
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = state
+            .start_host(1, request("gw_lan_cccccccc", 2))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "client_active");
+        state.stop_tunnel().await;
+        state
+            .start_host(1, request("gw_lan_cccccccc", 2))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

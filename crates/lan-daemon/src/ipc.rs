@@ -278,7 +278,7 @@ async fn dispatch_request(req: IpcRequest, state: &Arc<DaemonState>, conn: u64) 
                 hostname: hostname.or_else(|| Some(state.default_hostname.clone())),
                 takeover,
             };
-            match state.hosts.start(conn, req).await {
+            match state.start_host(conn, req).await {
                 Ok(entry) => IpcResponse::ok(Some(serde_json::json!({ "host": entry }))),
                 Err(e) => IpcResponse {
                     ok: false,
