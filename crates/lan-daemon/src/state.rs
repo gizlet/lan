@@ -146,16 +146,23 @@ impl DaemonState {
     }
 
     pub async fn stop_tunnel(&self) -> DaemonStatus {
+        let _role = self.role.lock().await;
+        self.stop_tunnel_locked().await
+    }
+
+    /// `stop_tunnel` with `role` held: this computer counts as a client until the client's TUN
+    /// is gone, so no host starts on its subnet while it is torn down.
+    async fn stop_tunnel_locked(&self) -> DaemonStatus {
         let prev = {
             let mut guard = self.tunnel.lock().await;
-            self.client_on
-                .store(false, std::sync::atomic::Ordering::SeqCst);
             std::mem::replace(&mut *guard, ActiveTunnel::Idle)
         };
         if let ActiveTunnel::Client { handle, forwarder } = prev {
             forwarder.abort();
             handle.stop().await;
         }
+        self.client_on
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let creds = self.auth.read().await.clone();
         let next = make_idle_status(creds.as_ref());
         let _ = self.status_tx.send(next.clone());
@@ -202,7 +209,7 @@ impl DaemonState {
             );
         }
         // A device is in one Gateway at a time.
-        self.stop_tunnel().await;
+        self.stop_tunnel_locked().await;
 
         let handle = start_client(
             ClientConfig {
@@ -376,6 +383,24 @@ mod tests {
             .start_host(1, request("gw_lan_cccccccc", 2))
             .await
             .unwrap();
+
+        // A disconnect still tearing the client down holds hosting back until its TUN is gone.
+        state.hosts.stop("gw_lan_cccccccc");
+        state
+            .client_on
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let teardown = state.role.lock().await;
+        let waiting = {
+            let state = state.clone();
+            tokio::spawn(async move { state.start_host(1, request("gw_lan_dddddddd", 4)).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(!waiting.is_finished());
+        state
+            .client_on
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(teardown);
+        waiting.await.unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
