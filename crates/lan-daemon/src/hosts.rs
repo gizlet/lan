@@ -170,7 +170,9 @@ impl Supervisor {
 
     /// Start hosting `req.gateway_id` on `10.199.<req.net>.0/24` for IPC connection `owner`.
     /// Starting a Gateway that is already starting or running on the same subnet returns it
-    /// unchanged.
+    /// unchanged and hands it to `owner`: a launcher that reconnects and asks again before its
+    /// earlier connection has closed keeps the host, which that connection's cleanup no longer
+    /// stops.
     pub async fn start(
         self: &Arc<Self>,
         owner: u64,
@@ -182,9 +184,18 @@ impl Supervisor {
         self.wait_released(&req.gateway_id, net).await?;
 
         let mut slots = self.slots.lock().unwrap();
-        if let Some(slot) = slots.get(&req.gateway_id) {
+        if let Some(slot) = slots.get_mut(&req.gateway_id) {
             if slot.entry.is_live() {
                 if slot.entry.net == net.n() && slot.entry.state != "stopping" {
+                    if slot.owner != owner {
+                        info!(
+                            gateway_id = %req.gateway_id,
+                            from = slot.owner,
+                            to = owner,
+                            "host handed to another IPC connection"
+                        );
+                        slot.owner = owner;
+                    }
                     return Ok(slot.entry.clone());
                 }
                 return Err(StartError::new(
@@ -654,6 +665,29 @@ exit 0
         assert_eq!(left[0].gateway_id, "gw_lan_bbbbbbbb");
 
         // Toggling straight back on reuses the subnet once the old host is gone.
+        sup.start(1, request("gw_lan_aaaaaaaa", 1)).await.unwrap();
+        wait_for(&sup, |l| {
+            l.len() == 2 && l.iter().all(|e| e.state == "running")
+        })
+        .await;
+
+        // A launcher that reconnected (connection 3) asks for the same host before connection 1
+        // has closed: the host is handed over, and closing connection 1 leaves it running.
+        let adopted = sup.start(3, request("gw_lan_aaaaaaaa", 1)).await.unwrap();
+        assert_eq!(adopted.state, "running");
+        sup.stop_owned_by(1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let still = sup.list();
+        assert_eq!(still.len(), 2);
+        assert!(
+            still
+                .iter()
+                .any(|e| e.gateway_id == "gw_lan_aaaaaaaa" && e.state == "running")
+        );
+        // Its new connection closing stops it.
+        sup.stop_owned_by(3);
+        let left = wait_for(&sup, |l| l.len() == 1).await;
+        assert_eq!(left[0].gateway_id, "gw_lan_bbbbbbbb");
         sup.start(1, request("gw_lan_aaaaaaaa", 1)).await.unwrap();
         wait_for(&sup, |l| {
             l.len() == 2 && l.iter().all(|e| e.state == "running")

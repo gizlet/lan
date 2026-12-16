@@ -46,7 +46,7 @@ Each `host_start` runs one `gizlet-lan host --supervised` child with the token i
 }
 ```
 
-A host belongs to the IPC connection that sent `host_start` and stops when that connection closes, so a launcher keeps one connection open while it hosts (and uses another for `hosts_subscribe`). `failed` and `ended` entries stay listed until `host_stop` or the next `host_start` for that Gateway. Read a running host's devices from its status page API, `GET http://127.0.0.1:<status_port>/api/status` (or `/ws` for updates).
+A host belongs to the IPC connection that sent `host_start` and stops when that connection closes, so a launcher keeps one connection open while it hosts (and uses another for `hosts_subscribe`). A `host_start` for a Gateway already starting or running on the same subnet returns it and hands it to the connection that asked, so a launcher that reconnects keeps its hosts once the earlier connection closes. `failed` and `ended` entries stay listed until `host_stop` or the next `host_start` for that Gateway. Read a running host's devices from its status page API, `GET http://127.0.0.1:<status_port>/api/status` (or `/ws` for updates).
 
 Client mode (handhelds): `connect` (`gateway_id`, `api_base`, `token`, `hostname`, `lan_key`), `disconnect`, `status`, `ping`, `auth_sync`, `auth_clear`, and `subscribe` (a stream of status lines).
 
