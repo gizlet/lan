@@ -45,15 +45,23 @@ jobs:
       head_sha: ${{ inputs.head_sha }}
       review-instructions: >-
         gizlet/lan is a Rust virtual-LAN daemon (crates/lan-core, crates/lan-daemon)
-        with an embedded React dashboard (web/) running as root/Administrator with
-        TUN/Wintun privileges. Pay particular attention to: (1) JWT EdDSA ticket
-        verification (signature, typ, aud, gw, sub, exp, role/owner checks) and peer
-        authorization; (2) shared-gateway TCP port 22/80 ingress blocking including
-        IPv4 header length and fragment edge cases; (3) IPC Unix socket / Windows
-        Named Pipe authentication and permissions; (4) Dashboard 127.0.0.1 DNS
-        rebinding (Host header validation), one-time launch token / HttpOnly cookie
-        handling, and CSRF/XSS; (5) safe IPv4 packet parsing without panics or
-        unbounded allocations; (6) never logging session tokens or secrets; and
-        (7) cross-platform Linux/macOS/Windows TUN teardown and clean shutdown.
+        with an embedded read-only React status page (web/), running as
+        root/Administrator with TUN/Wintun privileges. A desktop hosts each Gateway
+        in its own `gizlet-lan host --net n` process on 10.199.n.0/24, which
+        `gizlet-lan serve` starts and stops over IPC. Pay particular attention to:
+        (1) JWT EdDSA ticket verification (signature, typ, aud, gw, sub, exp,
+        role/owner checks) and peer authorization; (2) shared-gateway TCP port
+        22/80 ingress blocking including IPv4 header length and fragment edge
+        cases; (3) IPC Unix socket / Windows Named Pipe authentication and
+        permissions, and validation of host_start fields before they become a
+        child process's arguments and environment; (4) the status page's
+        127.0.0.1 binding, Host header check against DNS rebinding, WebSocket
+        Origin check, and absence of any state-changing route; it has no sign-in
+        on purpose (read-only, like a router's own status page), so do not report
+        the missing sign-in itself; (5) safe IPv4 packet parsing without panics or
+        unbounded allocations; (6) never logging session tokens or secrets;
+        (7) cross-platform Linux/macOS/Windows TUN teardown, supervision of the
+        host child processes, and clean shutdown; and (8) isolation between the
+        subnets one computer hosts (routing, broadcast and discovery reflection).
     secrets:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
