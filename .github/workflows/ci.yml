@@ -46,7 +46,7 @@ jobs:
       head_sha: ${{ inputs.head_sha }}
 
   web:
-    name: Web dashboard
+    name: Status page
     needs: start
     if: >-
       !cancelled() && (
@@ -71,7 +71,7 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - name: Install, typecheck, and build
+      - name: Install, typecheck, and build the status page
         working-directory: web
         run: |
           pnpm install --frozen-lockfile
@@ -205,7 +205,10 @@ jobs:
       !cancelled() && needs.web.result == 'success' && (
         needs.start.outputs.run == 'true'
         || (needs.start.result == 'skipped' && github.event_name != 'issue_comment'))
-    runs-on: macos-26
+    # GitHub's Apple silicon image. When that pool has no capacity, the repository variable
+    # MACOS_RUNNER names another hosted image (macos-15-intel builds the same universal binary,
+    # cross-compiling the arm64 half).
+    runs-on: ${{ vars.MACOS_RUNNER || 'macos-26' }}
     timeout-minutes: 35
     permissions:
       contents: read
@@ -379,9 +382,9 @@ jobs:
           {
             echo "gizlet-lan $GITHUB_REF_NAME — Gizlet Virtual LAN daemon & star-router."
             echo
-            echo '- `gizlet-lan-linux-aarch64`: Gizlet OS handheld minimal build (no embedded dashboard)'
-            echo '- `gizlet-lan-linux-aarch64-server`: Linux ARM64 server/desktop build (with embedded dashboard)'
-            echo '- `gizlet-lan-linux-x86_64`: Linux x86_64 server/desktop build (with embedded dashboard)'
+            echo '- `gizlet-lan-linux-aarch64`: Gizlet OS handheld minimal build (no status page)'
+            echo '- `gizlet-lan-linux-aarch64-server`: Linux ARM64 server/desktop build (with status page)'
+            echo '- `gizlet-lan-linux-x86_64`: Linux x86_64 server/desktop build (with status page)'
             echo '- `gizlet-lan-macos`: macOS universal binary (`arm64` + `x86_64`, macOS 14+)'
             echo '- `gizlet-lan-darwin-arm64`, `gizlet-lan-darwin-x86_64`: single-architecture macOS binaries'
             echo '- `gizlet-lan-windows-x64.exe`: Windows x64 static-CRT build (requires `wintun.dll`)'

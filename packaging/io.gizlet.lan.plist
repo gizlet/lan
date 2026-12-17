@@ -12,8 +12,6 @@
     <string>serve</string>
     <string>--socket</string>
     <string>/var/run/gizlet-lan/lan.sock</string>
-    <string>--dashboard-port</string>
-    <string>7780</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
