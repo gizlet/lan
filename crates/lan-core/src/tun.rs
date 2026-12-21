@@ -83,9 +83,12 @@ pub enum TunDevice {
 
 impl TunDevice {
     pub fn open_system(cfg: &TunConfig) -> io::Result<Self> {
-        let mut builder = tun_rs::DeviceBuilder::new()
-            .ipv4(cfg.ipv4, 24, None)
-            .mtu(cfg.mtu);
+        let mut builder = tun_rs::DeviceBuilder::new().ipv4(cfg.ipv4, 24, None);
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            builder = builder.mtu(cfg.mtu);
+        }
 
         #[cfg(target_os = "linux")]
         {
@@ -99,7 +102,11 @@ impl TunDevice {
 
         #[cfg(target_os = "windows")]
         {
+            // Pure IPv4 TUN with MTU 1150: `DeviceBuilder::mtu` also calls `set_mtu_v6` on
+            // Windows, which rejects values below IPv6's 1280-byte minimum with
+            // ERROR_INVALID_PARAMETER (os error 87).
             builder = builder
+                .mtu_v4(cfg.mtu)
                 .name(cfg.name.as_deref().unwrap_or(CLIENT_TUN_NAME))
                 .description("Gizlet Virtual LAN");
             if let Some(path) = &cfg.wintun_path {
