@@ -54,12 +54,26 @@ pub struct DirectReachability {
     pub lan_only: bool,
     pub udp_port: Option<u16>,
     pub direct_addrs: Vec<String>,
+    #[serde(default)]
+    pub stun_addrs: Vec<String>,
 }
 
 impl DirectReachability {
     pub fn from_addrs(addrs: &[SocketAddr], extra_public: &[SocketAddr]) -> Self {
+        Self::from_sources(addrs, extra_public, &[])
+    }
+
+    pub fn from_sources(
+        addrs: &[SocketAddr],
+        extra_public: &[SocketAddr],
+        stun_addrs: &[SocketAddr],
+    ) -> Self {
         let mut valid: Vec<SocketAddr> = Vec::new();
-        for &a in extra_public.iter().chain(addrs.iter()) {
+        for &a in extra_public
+            .iter()
+            .chain(stun_addrs.iter())
+            .chain(addrs.iter())
+        {
             if is_valid_direct_addr(a) && !valid.contains(&a) {
                 valid.push(a);
             }
@@ -67,6 +81,16 @@ impl DirectReachability {
         // Order: global IPv6, public IPv4, private LAN IPv4 (up to 16).
         valid.sort_by_key(|a| addr_priority(*a));
         valid.truncate(MAX_ADVERTISED_ADDRS);
+
+        let mut stun_list: Vec<String> = Vec::new();
+        for &a in stun_addrs {
+            if is_valid_direct_addr(a) {
+                let s = a.to_string();
+                if !stun_list.contains(&s) {
+                    stun_list.push(s);
+                }
+            }
+        }
 
         let has_global_ipv6 = valid
             .iter()
@@ -87,8 +111,32 @@ impl DirectReachability {
             lan_only,
             udp_port,
             direct_addrs: valid.into_iter().map(|a| a.to_string()).collect(),
+            stun_addrs: stun_list,
         }
     }
+}
+
+/// Enumerates this machine's non-loopback, non-link-local, non-virtual interface socket addresses
+/// for the given bound IPv4 and optional IPv6 UDP ports.
+pub fn local_socket_addrs(v4_port: u16, v6_port: Option<u16>) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for iface in netdev::get_interfaces() {
+        for net in iface.ipv4 {
+            let sa = SocketAddr::V4(SocketAddrV4::new(net.addr(), v4_port));
+            if is_valid_direct_addr(sa) && !out.contains(&sa) {
+                out.push(sa);
+            }
+        }
+        if let Some(p6) = v6_port {
+            for net in iface.ipv6 {
+                let sa = SocketAddr::new(IpAddr::V6(net.addr()), p6);
+                if is_valid_direct_addr(sa) && !out.contains(&sa) {
+                    out.push(sa);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn addr_priority(a: SocketAddr) -> u8 {

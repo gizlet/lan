@@ -1117,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "gizlet-lan"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "axum",
  "clap",
@@ -1749,16 +1749,21 @@ dependencies = [
 
 [[package]]
 name = "lan-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
  "ed25519-dalek",
  "iroh",
+ "iroh-base",
  "libc",
+ "n0-watcher",
  "netdev",
+ "noq-udp",
+ "portmapper",
  "rand 0.10.5",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

@@ -14,11 +14,13 @@ use iroh::endpoint::{Connection, QuicTransportConfig, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use crate::api::GizletApi;
-use crate::discovery::{DiscoveryReflector, is_global_v6, is_public_v4};
+use crate::discovery::{
+    DirectReachability, DiscoveryReflector, is_global_v6, is_public_v4, is_valid_direct_addr,
+};
 use crate::ipv4::{
     is_discovery_multicast, is_lan_broadcast, parse_ipv4, rewrite_dst_ipv4,
     should_drop_shared_ingress, transport_ports,
@@ -27,9 +29,20 @@ use crate::protocol::{
     ALPN, ClientMsg, LAN_MTU, LanNet, PeerInfo, ServerMsg, read_frame, sanitize_hostname,
     valid_lan_key, write_frame,
 };
+use crate::stun;
 use crate::tun::{TunConfig, TunDevice};
+use crate::udp_transport::{
+    UdpPunchTransport, encode_custom_addr, extract_socket_addr, to_punch_endpoint_addr,
+};
 
 const RECONNECT_BACKOFF_SECS: [u64; 4] = [2, 5, 15, 30];
+const INITIAL_STUN_TIMEOUT: Duration = Duration::from_millis(1500);
+const REFRESH_STUN_TIMEOUT: Duration = Duration::from_secs(2);
+const STUN_REFRESH_INTERVAL: Duration = Duration::from_secs(25);
+const PEER_REPORT_INTERVAL: Duration = Duration::from_secs(45);
+const DIAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(6);
+const MAX_DIAL_ATTEMPTS: usize = 2;
+const DIAL_PUNCH_INTERVAL: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -65,6 +78,7 @@ pub struct ClientConfig {
     pub lan_key: Option<String>,
     pub wintun_path: Option<PathBuf>,
     pub control_plane: Option<ClientControlPlane>,
+    pub stun_servers: Option<Vec<String>>,
     pub direct_override: Option<DirectDialTarget>,
 }
 
@@ -84,6 +98,8 @@ pub struct ClientSnapshot {
     pub rx_bps: u64,
     pub last_error: Option<String>,
     pub peers: Vec<PeerInfo>,
+    #[serde(default)]
+    pub public_addrs: Vec<String>,
 }
 
 struct PingRequest {
@@ -153,6 +169,56 @@ pub async fn start_client(
     })
 }
 
+struct ClientSocket {
+    ep: Endpoint,
+    udp: Arc<UdpPunchTransport>,
+}
+
+async fn bind_client_endpoint() -> Result<ClientSocket, String> {
+    let transport = QuicTransportConfig::builder()
+        .datagram_receive_buffer_size(Some(256 * 1024))
+        .datagram_send_buffer_size(256 * 1024)
+        .keep_alive_interval(Duration::from_secs(15))
+        .build();
+    let udp = UdpPunchTransport::bind(None).map_err(|e| format!("bind failed: {e}"))?;
+    let ep = Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        .relay_mode(RelayMode::Disabled)
+        .add_custom_transport(udp.clone())
+        .transport_config(transport)
+        .bind()
+        .await
+        .map_err(|e| format!("bind failed: {e}"))?;
+    Ok(ClientSocket { ep, udp })
+}
+
+async fn probe_client_addrs(
+    udp_transport: &UdpPunchTransport,
+    stun_servers: &[String],
+    timeout: Duration,
+    last_stun: &[SocketAddr],
+    snapshot_tx: &watch::Sender<ClientSnapshot>,
+) -> (Vec<String>, Vec<SocketAddr>) {
+    let probed = if stun_servers.is_empty() {
+        Vec::new()
+    } else {
+        udp_transport.probe_stun(stun_servers, timeout).await
+    };
+    let stun_addrs = if probed.is_empty() {
+        last_stun.to_vec()
+    } else {
+        probed
+    };
+    let locals = udp_transport.refresh_local_addrs(&stun_addrs);
+    let reach = DirectReachability::from_sources(&locals, &[], &stun_addrs);
+    if snapshot_tx.borrow().public_addrs != reach.stun_addrs {
+        let mut cur = snapshot_tx.borrow().clone();
+        cur.public_addrs = reach.stun_addrs.clone();
+        let _ = snapshot_tx.send(cur);
+    }
+    (reach.direct_addrs, stun_addrs)
+}
+
 async fn run_client_loop(
     cfg: ClientConfig,
     mut tun_override: Option<TunDevice>,
@@ -160,14 +226,128 @@ async fn run_client_loop(
     snapshot_tx: watch::Sender<ClientSnapshot>,
     mut ping_rx: mpsc::Receiver<PingRequest>,
 ) {
+    let sock = match bind_client_endpoint().await {
+        Ok(sock) => sock,
+        Err(reason) => {
+            let mut snap = snapshot_tx.borrow().clone();
+            snap.state = "disconnected".into();
+            snap.last_error = Some(reason);
+            let _ = snapshot_tx.send(snap);
+            return;
+        }
+    };
+    let our_endpoint_id = sock.ep.id().to_string();
+    let stun_servers = cfg
+        .stun_servers
+        .clone()
+        .unwrap_or_else(|| stun::configured_servers(cfg.control_plane.is_some()));
+    let (init_direct, init_stun) = probe_client_addrs(
+        &sock.udp,
+        &stun_servers,
+        INITIAL_STUN_TIMEOUT,
+        &[],
+        &snapshot_tx,
+    )
+    .await;
+    let direct_addrs_state = Arc::new(RwLock::new(init_direct));
+    let stun_addrs_state = Arc::new(RwLock::new(init_stun));
+
+    // Periodic same-socket STUN keepalive + endpoint reporter while Virtual LAN is active.
+    let (reporter_stop_tx, mut reporter_stop_rx) = watch::channel(false);
+    let reporter_task = cfg.control_plane.clone().map(|cp| {
+        let udp = sock.udp.clone();
+        let servers = stun_servers.clone();
+        let gw_id = cfg.gateway_id.clone();
+        let ep_id = our_endpoint_id.clone();
+        let direct_state = direct_addrs_state.clone();
+        let stun_state = stun_addrs_state.clone();
+        let snap_tx = snapshot_tx.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(STUN_REFRESH_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            let mut last_reported_at = Instant::now();
+            loop {
+                tokio::select! {
+                    _ = reporter_stop_rx.changed() => break,
+                    _ = tick.tick() => {
+                        let prev_stun = stun_state.read().await.clone();
+                        let (next_direct, next_stun) = probe_client_addrs(
+                            &udp,
+                            &servers,
+                            REFRESH_STUN_TIMEOUT,
+                            &prev_stun,
+                            &snap_tx,
+                        )
+                        .await;
+                        *stun_state.write().await = next_stun;
+                        let changed = {
+                            let mut cur = direct_state.write().await;
+                            let diff = *cur != next_direct;
+                            if diff {
+                                *cur = next_direct.clone();
+                            }
+                            diff
+                        };
+                        if !next_direct.is_empty()
+                            && (changed || last_reported_at.elapsed() >= PEER_REPORT_INTERVAL)
+                        {
+                            match cp
+                                .api
+                                .put_peer_endpoint(&cp.token, &gw_id, &ep_id, &next_direct)
+                                .await
+                            {
+                                Ok(_) => {
+                                    last_reported_at = Instant::now();
+                                }
+                                Err(crate::api::ApiError::Remote {
+                                    status: 401 | 403 | 404,
+                                    ..
+                                }) => {
+                                    debug!(gateway_id = %gw_id, "control plane refused periodic peer report; stopping reporter");
+                                    break;
+                                }
+                                Err(e) => {
+                                    debug!(gateway_id = %gw_id, "periodic peer endpoint report failed: {e}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    });
+
     let mut attempt: usize = 0;
+    let mut kicked = false;
+    let mut fatal_auth = false;
 
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
 
-        let target = match resolve_target(&cfg).await {
+        let our_addrs = {
+            let cur = direct_addrs_state.read().await.clone();
+            if cur.is_empty() && cfg.control_plane.is_some() {
+                let prev_stun = stun_addrs_state.read().await.clone();
+                let (next_direct, next_stun) = probe_client_addrs(
+                    &sock.udp,
+                    &stun_servers,
+                    INITIAL_STUN_TIMEOUT,
+                    &prev_stun,
+                    &snapshot_tx,
+                )
+                .await;
+                *stun_addrs_state.write().await = next_stun;
+                *direct_addrs_state.write().await = next_direct.clone();
+                next_direct
+            } else {
+                cur
+            }
+        };
+
+        let target = match resolve_target(&cfg, &our_endpoint_id, &our_addrs).await {
             Ok(t) => t,
             Err(err) => {
                 let fatal = matches!(
@@ -186,6 +366,9 @@ async fn run_client_loop(
                 .into();
                 snap.last_error = Some(err.to_string());
                 let _ = snapshot_tx.send(snap);
+                if fatal {
+                    fatal_auth = true;
+                }
                 if fatal || cfg.direct_override.is_some() {
                     break;
                 }
@@ -210,6 +393,7 @@ async fn run_client_loop(
 
         let outcome = run_single_session(
             &cfg,
+            &sock,
             &target,
             tun_override.take(),
             &mut shutdown_rx,
@@ -221,14 +405,8 @@ async fn run_client_loop(
         match outcome {
             SessionEnd::Stopped => break,
             SessionEnd::Kicked => {
-                let mut snap = snapshot_tx.borrow().clone();
-                snap.state = "kicked".into();
-                snap.ipv4.clear();
-                snap.peers.clear();
-                snap.tx_bps = 0;
-                snap.rx_bps = 0;
-                let _ = snapshot_tx.send(snap);
-                return;
+                kicked = true;
+                break;
             }
             SessionEnd::Disconnected(reason) => {
                 if *shutdown_rx.borrow() || cfg.direct_override.is_some() {
@@ -245,7 +423,20 @@ async fn run_client_loop(
                 let _ = snapshot_tx.send(snap);
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(delay)) => continue,
+                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {
+                        let prev_stun = stun_addrs_state.read().await.clone();
+                        let (next_direct, next_stun) = probe_client_addrs(
+                            &sock.udp,
+                            &stun_servers,
+                            INITIAL_STUN_TIMEOUT,
+                            &prev_stun,
+                            &snapshot_tx,
+                        )
+                        .await;
+                        *stun_addrs_state.write().await = next_stun;
+                        *direct_addrs_state.write().await = next_direct;
+                        continue;
+                    }
                 }
             }
             SessionEnd::ConnectedThenLost(reason) => {
@@ -263,14 +454,44 @@ async fn run_client_loop(
                 let _ = snapshot_tx.send(snap);
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(delay)) => continue,
+                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {
+                        let prev_stun = stun_addrs_state.read().await.clone();
+                        let (next_direct, next_stun) = probe_client_addrs(
+                            &sock.udp,
+                            &stun_servers,
+                            INITIAL_STUN_TIMEOUT,
+                            &prev_stun,
+                            &snapshot_tx,
+                        )
+                        .await;
+                        *stun_addrs_state.write().await = next_stun;
+                        *direct_addrs_state.write().await = next_direct;
+                        continue;
+                    }
                 }
             }
         }
     }
 
+    let _ = reporter_stop_tx.send(true);
+    if let Some(t) = reporter_task {
+        t.abort();
+    }
+    if !kicked
+        && !fatal_auth
+        && let Some(cp) = &cfg.control_plane
+    {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            cp.api
+                .delete_peer_endpoint(&cp.token, &cfg.gateway_id, Some(&our_endpoint_id)),
+        )
+        .await;
+    }
+    sock.ep.close().await;
+
     let mut snap = snapshot_tx.borrow().clone();
-    snap.state = "disconnected".into();
+    snap.state = if kicked { "kicked" } else { "disconnected" }.into();
     snap.ipv4.clear();
     snap.peers.clear();
     snap.tx_bps = 0;
@@ -285,16 +506,52 @@ enum SessionEnd {
     ConnectedThenLost(String),
 }
 
-async fn resolve_target(cfg: &ClientConfig) -> Result<DirectDialTarget, ClientError> {
+async fn resolve_target(
+    cfg: &ClientConfig,
+    our_endpoint_id: &str,
+    our_direct_addrs: &[String],
+) -> Result<DirectDialTarget, ClientError> {
     if let Some(ov) = &cfg.direct_override {
-        return Ok(ov.clone());
+        return Ok(DirectDialTarget {
+            addr: to_punch_endpoint_addr(&ov.addr),
+            ticket: ov.ticket.clone(),
+            gateway_name: ov.gateway_name.clone(),
+        });
     }
     let Some(cp) = &cfg.control_plane else {
         return Err(ClientError::Iroh(
             "missing control plane or direct target".into(),
         ));
     };
-    let resp = cp.api.connect(&cp.token, &cfg.gateway_id).await?;
+    let resp = match cp
+        .api
+        .connect_with_peer(
+            &cp.token,
+            &cfg.gateway_id,
+            Some(our_endpoint_id),
+            our_direct_addrs,
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(err @ crate::api::ApiError::Remote { status: 409, .. }) => {
+            // Gateway is currently offline: still publish our endpoint so the Host can punch
+            // immediately the moment it comes online.
+            if !our_direct_addrs.is_empty() {
+                let _ = cp
+                    .api
+                    .put_peer_endpoint(
+                        &cp.token,
+                        &cfg.gateway_id,
+                        our_endpoint_id,
+                        our_direct_addrs,
+                    )
+                    .await;
+            }
+            return Err(err.into());
+        }
+        Err(err) => return Err(err.into()),
+    };
     let ep_id = EndpointId::from_str(&resp.gateway.endpoint_id)
         .map_err(|e| ClientError::Iroh(format!("invalid endpoint_id: {e}")))?;
     let addrs: Vec<TransportAddr> = resp
@@ -302,7 +559,7 @@ async fn resolve_target(cfg: &ClientConfig) -> Result<DirectDialTarget, ClientEr
         .direct_addrs
         .iter()
         .filter_map(|s| s.parse::<SocketAddr>().ok())
-        .map(TransportAddr::Ip)
+        .map(|sa| TransportAddr::Custom(encode_custom_addr(sa)))
         .collect();
     if addrs.is_empty() {
         return Err(ClientError::Iroh(
@@ -318,53 +575,90 @@ async fn resolve_target(cfg: &ClientConfig) -> Result<DirectDialTarget, ClientEr
 
 async fn run_single_session(
     cfg: &ClientConfig,
+    sock: &ClientSocket,
     target: &DirectDialTarget,
     tun_override: Option<TunDevice>,
     shutdown_rx: &mut watch::Receiver<bool>,
     snapshot_tx: &watch::Sender<ClientSnapshot>,
     ping_rx: &mut mpsc::Receiver<PingRequest>,
 ) -> SessionEnd {
-    let transport = QuicTransportConfig::builder()
-        .datagram_receive_buffer_size(Some(256 * 1024))
-        .datagram_send_buffer_size(256 * 1024)
-        .keep_alive_interval(Duration::from_secs(15))
-        .build();
-
-    let ep = match Endpoint::builder(presets::Minimal)
-        .relay_mode(RelayMode::Disabled)
-        .transport_config(transport)
-        .bind()
-        .await
-    {
-        Ok(e) => e,
-        Err(e) => return SessionEnd::Disconnected(format!("bind failed: {e}")),
+    let punch_addrs: Vec<SocketAddr> = target
+        .addr
+        .addrs
+        .iter()
+        .filter_map(extract_socket_addr)
+        .filter(|sa| is_valid_direct_addr(*sa))
+        .collect();
+    let punch_task = if !punch_addrs.is_empty() {
+        let udp = sock.udp.clone();
+        Some(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(DIAL_PUNCH_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                for &addr in &punch_addrs {
+                    let _ = udp.send_punch(addr).await;
+                }
+            }
+        }))
+    } else {
+        None
     };
 
-    let conn = tokio::select! {
-        _ = shutdown_rx.changed() => {
-            ep.close().await;
-            return SessionEnd::Stopped;
-        }
-        res = tokio::time::timeout(Duration::from_secs(12), ep.connect(target.addr.clone(), ALPN)) => {
-            match res {
-                Ok(Ok(c)) => c,
-                Ok(Err(e)) => {
-                    ep.close().await;
-                    return SessionEnd::Disconnected(format!("direct dial failed: {e}"));
+    let max_attempts = if cfg.direct_override.is_some() {
+        1
+    } else {
+        MAX_DIAL_ATTEMPTS
+    };
+    let mut last_dial_err = String::from("direct dial timed out");
+    let mut connected = None;
+    for attempt_idx in 0..max_attempts {
+        let conn_res = tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if let Some(t) = punch_task {
+                    t.abort();
                 }
-                Err(_) => {
-                    ep.close().await;
-                    return SessionEnd::Disconnected("direct dial timed out".into());
+                return SessionEnd::Stopped;
+            }
+            res = tokio::time::timeout(DIAL_ATTEMPT_TIMEOUT, sock.ep.connect(target.addr.clone(), ALPN)) => res,
+        };
+        match conn_res {
+            Ok(Ok(c)) => {
+                connected = Some(c);
+                break;
+            }
+            Ok(Err(e)) => {
+                last_dial_err = format!("direct dial failed: {e}");
+                if attempt_idx + 1 < max_attempts {
+                    debug!(
+                        attempt = attempt_idx + 1,
+                        "dial attempt failed ({e}); retrying immediately for NAT hole-punch"
+                    );
+                }
+            }
+            Err(_) => {
+                last_dial_err = "direct dial timed out".into();
+                if attempt_idx + 1 < max_attempts {
+                    debug!(
+                        attempt = attempt_idx + 1,
+                        "dial attempt timed out; starting fresh QUIC Initial for NAT hole-punch"
+                    );
                 }
             }
         }
+    }
+    if let Some(t) = punch_task {
+        t.abort();
+    }
+
+    let Some(conn) = connected else {
+        return SessionEnd::Disconnected(last_dial_err);
     };
 
     let (mut send, mut recv) = match conn.open_bi().await {
         Ok(pair) => pair,
         Err(e) => {
             conn.close(1u32.into(), b"open_bi_failed");
-            ep.close().await;
             return SessionEnd::Disconnected(format!("control stream failed: {e}"));
         }
     };
@@ -376,7 +670,6 @@ async fn run_single_session(
     };
     if let Err(e) = write_frame(&mut send, &hello).await {
         conn.close(2u32.into(), b"hello_failed");
-        ep.close().await;
         return SessionEnd::Disconnected(format!("hello write failed: {e}"));
     }
 
@@ -393,20 +686,20 @@ async fn run_single_session(
             shared,
         })) => {
             let Some((ip, net)) = parse_assignment(&ipv4, &gw_ipv4) else {
-                ep.close().await;
+                conn.close(3u32.into(), b"bad_assignment");
                 return SessionEnd::Disconnected("invalid assigned ipv4".into());
             };
             (ip, net, gw_ipv4, mtu, shared)
         }
         Ok(Ok(ServerMsg::Kick { reason })) => {
-            ep.close().await;
+            conn.close(4u32.into(), reason.as_bytes());
             if reason == "kicked" {
                 return SessionEnd::Kicked;
             }
             return SessionEnd::Disconnected(format!("rejected: {reason}"));
         }
         _ => {
-            ep.close().await;
+            conn.close(5u32.into(), b"handshake_timeout");
             return SessionEnd::Disconnected("handshake rejected or timed out".into());
         }
     };
@@ -422,7 +715,6 @@ async fn run_single_session(
             Ok(t) => Arc::new(t),
             Err(e) => {
                 conn.close(3u32.into(), b"tun_failed");
-                ep.close().await;
                 return SessionEnd::Disconnected(format!("failed to open TUN: {e}"));
             }
         },
@@ -437,6 +729,7 @@ async fn run_single_session(
 
     info!(gateway = %target.gateway_name, ipv4 = %local_ip, shared, "connected to Gateway");
     let (path_label, rtt_ms) = describe_client_path(&conn);
+    let public_addrs = snapshot_tx.borrow().public_addrs.clone();
     let _ = snapshot_tx.send(ClientSnapshot {
         state: "connected".into(),
         gateway_id: cfg.gateway_id.clone(),
@@ -451,6 +744,7 @@ async fn run_single_session(
         rx_bps: 0,
         last_error: None,
         peers: Vec::new(),
+        public_addrs,
     });
 
     let tx_bytes = Arc::new(AtomicU64::new(0));
@@ -667,7 +961,6 @@ async fn run_single_session(
     outbound_task.abort();
     inbound_task.abort();
     conn.close(0u32.into(), b"disconnect");
-    ep.close().await;
     drop(reflector);
     drop(tun);
     end
@@ -703,13 +996,13 @@ fn describe_client_path(conn: &Connection) -> (String, Option<u32>) {
         return ("p2p".into(), None);
     };
     let rtt_ms = Some(p.rtt().as_millis().min(u32::MAX as u128) as u32);
-    let label = match p.remote_addr() {
-        TransportAddr::Ip(sa) => match sa.ip() {
+    let label = match extract_socket_addr(p.remote_addr()) {
+        Some(sa) => match sa.ip() {
             IpAddr::V6(v6) if is_global_v6(v6) => "ipv6",
             IpAddr::V4(v4) if is_public_v4(v4) => "p2p",
             _ => "lan",
         },
-        _ => "p2p",
+        None => "p2p",
     };
     (label.to_string(), rtt_ms)
 }

@@ -57,6 +57,8 @@ pub struct DaemonStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     pub peers: Vec<PeerInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_addrs: Vec<String>,
 }
 
 enum ActiveTunnel {
@@ -221,6 +223,7 @@ impl DaemonState {
                     api,
                     token: creds.token.clone(),
                 }),
+                stun_servers: None,
                 direct_override: None,
             },
             None,
@@ -289,6 +292,7 @@ fn make_idle_status(auth: Option<&AuthCredentials>) -> DaemonStatus {
         rx_bps: 0,
         last_error: None,
         peers: Vec::new(),
+        public_addrs: Vec::new(),
     }
 }
 
@@ -319,6 +323,7 @@ fn client_to_daemon_status(auth: Option<&AuthCredentials>, snap: &ClientSnapshot
         rx_bps: snap.rx_bps,
         last_error: snap.last_error.clone(),
         peers: snap.peers.clone(),
+        public_addrs: snap.public_addrs.clone(),
     }
 }
 
