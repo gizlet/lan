@@ -4,8 +4,9 @@
 //! runs one host (one `gizlet-lan host` process) per Gateway, each with its own `n`, TUN and UDP
 //! port.
 
-use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -13,14 +14,16 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use iroh::endpoint::{Connection, QuicTransportConfig, presets};
-use iroh::{Endpoint, EndpointAddr, RelayMode, TransportAddr, Watcher};
+use iroh::{Endpoint, EndpointAddr, RelayMode};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tracing::{debug, info, warn};
 
-use crate::api::GizletApi;
-use crate::discovery::{DirectReachability, DiscoveryReflector, is_global_v6, is_public_v4};
+use crate::api::{GatewayPeerEndpoint, GizletApi};
+use crate::discovery::{
+    DirectReachability, DiscoveryReflector, is_global_v6, is_public_v4, is_valid_direct_addr,
+};
 use crate::ipv4::{
     is_discovery_multicast, is_lan_broadcast, is_replicated_discovery, parse_ipv4,
     rewrite_dst_ipv4, transport_ports,
@@ -30,10 +33,17 @@ use crate::protocol::{
     ALPN, ClientMsg, LAN_MTU, LanNet, PeerInfo, ServerMsg, read_frame, sanitize_hostname,
     valid_lan_key, write_frame,
 };
+use crate::stun;
 use crate::ticket::{KeyStore, TicketError};
 use crate::tun::{TunConfig, TunDevice, host_tun_name};
+use crate::udp_transport::{UdpPunchTransport, extract_socket_addr};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(45);
+const STUN_REFRESH_INTERVAL: Duration = Duration::from_secs(25);
+const PEER_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const PUNCH_INTERVAL: Duration = Duration::from_secs(2);
+const INITIAL_STUN_TIMEOUT: Duration = Duration::from_millis(1500);
+const REFRESH_STUN_TIMEOUT: Duration = Duration::from_secs(2);
 const BROADCAST_LIMIT_PPS: f64 = 64.0;
 const KEY_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 
@@ -71,6 +81,8 @@ pub struct HostConfig {
     pub wintun_path: Option<PathBuf>,
     /// Optional control plane API + bearer token. `None` runs standalone (used in unit tests).
     pub control_plane: Option<HostControlPlane>,
+    /// Optional STUN server override (`None` uses `GIZLET_STUN_SERVERS` or defaults when control plane is set).
+    pub stun_servers: Option<Vec<String>>,
     /// Optional initial KeyStore override (defaults to `KeyStore::with_builtin()`).
     pub key_store: Option<KeyStore>,
 }
@@ -101,10 +113,15 @@ pub struct HostSnapshot {
     pub broadcast_pps: u64,
     pub reachability: DirectReachability,
     pub peers: Vec<PeerInfo>,
+    #[serde(default)]
+    pub discovered_peers: Vec<GatewayPeerEndpoint>,
+    #[serde(default)]
+    pub connected_endpoint_ids: Vec<String>,
 }
 
 struct PeerSlot {
     conn_id: u64,
+    endpoint_id: String,
     user_id: String,
     handle: String,
     hostname: String,
@@ -137,6 +154,8 @@ struct SharedHost {
     last_key_refresh: Mutex<Option<Instant>>,
     kicked: RwLock<HashMap<String, u64>>,
     reachability: RwLock<DirectReachability>,
+    discovered_peers: RwLock<Vec<GatewayPeerEndpoint>>,
+    transport: Arc<UdpPunchTransport>,
     tx_bytes_total: AtomicU64,
     rx_bytes_total: AtomicU64,
     tx_bps_total: AtomicU64,
@@ -161,7 +180,7 @@ pub struct HostHandle {
 
 impl HostHandle {
     pub fn endpoint_addr(&self) -> EndpointAddr {
-        self.endpoint.addr()
+        EndpointAddr::from_parts(self.endpoint.id(), self.shared.transport.current_addrs())
     }
 
     pub fn endpoint_id(&self) -> String {
@@ -252,34 +271,55 @@ pub async fn start_host(
         .keep_alive_interval(Duration::from_secs(15))
         .build();
 
-    let mut builder = Endpoint::builder(presets::Minimal)
+    let udp_transport =
+        UdpPunchTransport::bind(cfg.bind_port).map_err(|e| HostError::Bind(e.to_string()))?;
+
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
         .relay_mode(RelayMode::Disabled)
+        .add_custom_transport(udp_transport.clone())
         .alpns(vec![ALPN.to_vec()])
-        .transport_config(transport);
-
-    if let Some(port) = cfg.bind_port {
-        builder = builder
-            .bind_addr(SocketAddr::V4(SocketAddrV4::new(
-                Ipv4Addr::UNSPECIFIED,
-                port,
-            )))
-            .map_err(|e| HostError::Bind(e.to_string()))?;
-    }
-
-    let endpoint = builder
+        .transport_config(transport)
         .bind()
         .await
         .map_err(|e| HostError::Bind(e.to_string()))?;
 
     let endpoint_id = endpoint.id().to_string();
-    let initial_addrs = extract_ip_addrs(&endpoint.addr());
-    let reachability = DirectReachability::from_addrs(&initial_addrs, &cfg.extra_public_addrs);
+
+    // Keep UPnP/NAT-PMP/PCP working alongside STUN when connected to the control plane.
+    let portmapper_client = if cfg.control_plane.is_some() {
+        let pm = portmapper::Client::default();
+        if let Some(p) = NonZeroU16::new(udp_transport.v4_port()) {
+            pm.update_local_port(p);
+            pm.procure_mapping();
+        }
+        Some(pm)
+    } else {
+        None
+    };
+
+    let stun_servers = cfg
+        .stun_servers
+        .clone()
+        .unwrap_or_else(|| stun::configured_servers(cfg.control_plane.is_some()));
+    let initial_stun = udp_transport
+        .probe_stun(&stun_servers, INITIAL_STUN_TIMEOUT)
+        .await;
+    let initial_upnp = portmapper_client
+        .as_ref()
+        .and_then(|pm| *pm.watch_external_address().borrow())
+        .map(SocketAddr::V4);
+    let initial_extra = combine_extra_public(&cfg.extra_public_addrs, initial_upnp);
+    let initial_local = udp_transport.refresh_local_addrs(&initial_stun);
+    let reachability =
+        DirectReachability::from_sources(&initial_local, &initial_extra, &initial_stun);
 
     // Register with control plane upfront so host conflicts (409) fail fast before serving.
     let mut initial_rev = cfg.rev;
     let mut initial_shared = cfg.shared;
     let mut initial_max = cfg.max_devices;
     let mut initial_kicked = HashMap::new();
+    let mut initial_discovered_peers = Vec::new();
     if let Some(cp) = &cfg.control_plane {
         match cp
             .api
@@ -299,6 +339,7 @@ pub async fn start_host(
                 for k in resp.kicked {
                     initial_kicked.insert(k.user_id, k.kicked_at);
                 }
+                initial_discovered_peers = resp.peers;
             }
             Err(crate::api::ApiError::Remote { status: 409, .. }) => {
                 endpoint.close().await;
@@ -330,6 +371,7 @@ pub async fn start_host(
         rev: initial_rev,
         shared: initial_shared,
         reachability: reachability.clone(),
+        discovered_peers: initial_discovered_peers.clone(),
         ..Default::default()
     };
     let (snapshot_tx, snapshot_rx) = watch::channel(init_snap);
@@ -351,6 +393,8 @@ pub async fn start_host(
         last_key_refresh: Mutex::new(None),
         kicked: RwLock::new(initial_kicked),
         reachability: RwLock::new(reachability),
+        discovered_peers: RwLock::new(initial_discovered_peers),
+        transport: udp_transport,
         tx_bytes_total: AtomicU64::new(0),
         rx_bytes_total: AtomicU64::new(0),
         tx_bps_total: AtomicU64::new(0),
@@ -422,35 +466,106 @@ pub async fn start_host(
         }));
     }
 
-    // Task 3: Watch Iroh endpoint address changes + 45s control-plane heartbeat & kicked sync.
+    // Task 3: Periodic same-socket STUN keepalive/refresh + UPnP watch + 45s control-plane heartbeat.
     {
-        let ep = endpoint.clone();
         let st = shared.clone();
         let extra_pub = cfg.extra_public_addrs.clone();
+        let servers = stun_servers.clone();
+        let pm = portmapper_client;
         let mut stop = shutdown_rx.clone();
         tasks.push(tokio::spawn(async move {
-            let mut addr_watcher = ep.watch_addr();
+            let mut upnp_rx = pm.as_ref().map(|c| c.watch_external_address());
+            let mut stun_tick = tokio::time::interval(STUN_REFRESH_INTERVAL);
+            stun_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            stun_tick.tick().await; // initial probe already completed
             let mut hb_tick = tokio::time::interval(HEARTBEAT_INTERVAL);
             hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             hb_tick.tick().await; // initial PUT already succeeded
+            let mut last_stun = initial_stun;
             loop {
                 tokio::select! {
                     _ = stop.changed() => break,
-                    res = addr_watcher.updated() => {
-                        if let Ok(addr) = res {
-                            let ips = extract_ip_addrs(&addr);
-                            let reach = DirectReachability::from_addrs(&ips, &extra_pub);
-                            let changed = *st.reachability.read().await != reach;
-                            if changed {
-                                *st.reachability.write().await = reach.clone();
-                                sync_heartbeat(&st, &reach.direct_addrs).await;
-                                publish_snapshot(&st, true).await;
+                    Ok(()) = async {
+                        match upnp_rx.as_mut() {
+                            Some(rx) => rx.changed().await.map_err(|_| ()),
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        let upnp = upnp_rx.as_ref().and_then(|rx| *rx.borrow()).map(SocketAddr::V4);
+                        let extra = combine_extra_public(&extra_pub, upnp);
+                        let locals = st.transport.refresh_local_addrs(&last_stun);
+                        let reach = DirectReachability::from_sources(&locals, &extra, &last_stun);
+                        if *st.reachability.read().await != reach {
+                            *st.reachability.write().await = reach.clone();
+                            sync_heartbeat(&st, &reach.direct_addrs).await;
+                            publish_snapshot(&st, true).await;
+                        }
+                    }
+                    _ = stun_tick.tick() => {
+                        if st.ended_tx.borrow().is_some() {
+                            break;
+                        }
+                        if !servers.is_empty() {
+                            let probed = st
+                                .transport
+                                .probe_stun(&servers, REFRESH_STUN_TIMEOUT)
+                                .await;
+                            if !probed.is_empty() {
+                                last_stun = probed;
                             }
+                        }
+                        let upnp = upnp_rx.as_ref().and_then(|rx| *rx.borrow()).map(SocketAddr::V4);
+                        let extra = combine_extra_public(&extra_pub, upnp);
+                        let locals = st.transport.refresh_local_addrs(&last_stun);
+                        let reach = DirectReachability::from_sources(&locals, &extra, &last_stun);
+                        if *st.reachability.read().await != reach {
+                            *st.reachability.write().await = reach.clone();
+                            sync_heartbeat(&st, &reach.direct_addrs).await;
+                            publish_snapshot(&st, true).await;
                         }
                     }
                     _ = hb_tick.tick() => {
+                        if st.ended_tx.borrow().is_some() {
+                            break;
+                        }
                         let addrs = st.reachability.read().await.direct_addrs.clone();
                         sync_heartbeat(&st, &addrs).await;
+                    }
+                }
+            }
+            drop(pm);
+        }));
+    }
+
+    // Task 5: Poll gizlet.io for active member peer endpoints and send same-socket UDP hole-punches.
+    if cfg.control_plane.is_some() {
+        let st = shared.clone();
+        let mut stop = shutdown_rx.clone();
+        tasks.push(tokio::spawn(async move {
+            punch_unconnected_peers(&st).await;
+            let mut poll_tick = tokio::time::interval(PEER_POLL_INTERVAL);
+            poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            poll_tick.tick().await;
+            let mut punch_tick = tokio::time::interval(PUNCH_INTERVAL);
+            punch_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            punch_tick.tick().await;
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    _ = poll_tick.tick() => {
+                        if st.ended_tx.borrow().is_some() {
+                            break;
+                        }
+                        if poll_discovered_peers(&st).await {
+                            publish_snapshot(&st, true).await;
+                            punch_unconnected_peers(&st).await;
+                        }
+                    }
+                    _ = punch_tick.tick() => {
+                        if st.ended_tx.borrow().is_some() {
+                            break;
+                        }
+                        punch_unconnected_peers(&st).await;
                     }
                 }
             }
@@ -507,14 +622,71 @@ pub async fn start_host(
     })
 }
 
-fn extract_ip_addrs(addr: &EndpointAddr) -> Vec<SocketAddr> {
-    addr.addrs
-        .iter()
-        .filter_map(|t| match t {
-            TransportAddr::Ip(sa) => Some(*sa),
-            _ => None,
-        })
-        .collect()
+fn combine_extra_public(configured: &[SocketAddr], upnp: Option<SocketAddr>) -> Vec<SocketAddr> {
+    let mut out = configured.to_vec();
+    if let Some(addr) = upnp
+        && !out.contains(&addr)
+    {
+        out.push(addr);
+    }
+    out
+}
+
+async fn poll_discovered_peers(st: &Arc<SharedHost>) -> bool {
+    let Some(cp) = &st.control_plane else {
+        return false;
+    };
+    if st.ended_tx.borrow().is_some() {
+        return false;
+    }
+    match cp.api.list_peers(&cp.token, &st.gateway_id).await {
+        Ok(resp) => {
+            st.rev.fetch_max(resp.rev, Ordering::SeqCst);
+            let mut guard = st.discovered_peers.write().await;
+            if *guard != resp.peers {
+                *guard = resp.peers;
+                return true;
+            }
+            false
+        }
+        Err(crate::api::ApiError::Remote { status, .. }) if matches!(status, 401 | 403 | 404) => {
+            let reason = if status == 404 {
+                END_GATEWAY_DELETED
+            } else {
+                END_UNAUTHORIZED
+            };
+            warn!(gateway_id = %st.gateway_id, status, reason, "gizlet.io refused peer poll; stopping");
+            end_host(st, reason).await;
+            false
+        }
+        Err(e) => {
+            debug!("gateway peer poll failed: {e}");
+            false
+        }
+    }
+}
+
+async fn punch_unconnected_peers(st: &Arc<SharedHost>) {
+    let connected_ids: HashSet<String> = st
+        .peers
+        .read()
+        .await
+        .values()
+        .map(|p| p.endpoint_id.clone())
+        .collect();
+    let candidates = st.discovered_peers.read().await.clone();
+    for peer in candidates {
+        if peer.endpoint_id == st.endpoint_id || connected_ids.contains(&peer.endpoint_id) {
+            continue;
+        }
+        for raw in &peer.direct_addrs {
+            if let Ok(addr) = raw.parse::<SocketAddr>()
+                && is_valid_direct_addr(addr)
+            {
+                let _ = st.transport.send_punch(addr).await;
+            }
+        }
+    }
 }
 
 async fn sync_heartbeat(st: &Arc<SharedHost>, direct_addrs: &[String]) {
@@ -556,9 +728,22 @@ async fn sync_heartbeat(st: &Arc<SharedHost>, direct_addrs: &[String]) {
                     disconnected_any = true;
                 }
             }
+            let mut peers_changed = false;
+            {
+                let mut guard = st.discovered_peers.write().await;
+                if *guard != resp.peers {
+                    *guard = resp.peers;
+                    peers_changed = true;
+                }
+            }
             if disconnected_any {
                 broadcast_peers(st).await;
+            }
+            if disconnected_any || peers_changed {
                 publish_snapshot(st, true).await;
+            }
+            if peers_changed {
+                punch_unconnected_peers(st).await;
             }
         }
         Err(crate::api::ApiError::Remote { status, .. })
@@ -767,6 +952,7 @@ async fn handle_peer_connection(st: Arc<SharedHost>, conn: Connection) {
     let conn_id = st.next_conn_id.fetch_add(1, Ordering::Relaxed);
     let slot = Arc::new(PeerSlot {
         conn_id,
+        endpoint_id: conn.remote_id().to_string(),
         user_id: claims.sub.clone(),
         handle: claims.handle.clone(),
         hostname: hostname.clone(),
@@ -965,13 +1151,13 @@ fn describe_conn_path(conn: &Connection) -> (Option<String>, Option<u32>) {
         return (Some("p2p".into()), None);
     };
     let rtt_ms = Some(p.rtt().as_millis().min(u32::MAX as u128) as u32);
-    let label = match p.remote_addr() {
-        TransportAddr::Ip(sa) => match sa.ip() {
+    let label = match extract_socket_addr(p.remote_addr()) {
+        Some(sa) => match sa.ip() {
             IpAddr::V6(v6) if is_global_v6(v6) => "ipv6",
             IpAddr::V4(v4) if is_public_v4(v4) => "p2p",
             _ => "lan",
         },
-        _ => "p2p",
+        None => "p2p",
     };
     (Some(label.to_string()), rtt_ms)
 }
@@ -1038,6 +1224,8 @@ async fn publish_snapshot(st: &Arc<SharedHost>, running: bool) {
         .collect();
     let max_devices = st.pool.lock().await.max_devices();
     let reachability = st.reachability.read().await.clone();
+    let discovered_peers = st.discovered_peers.read().await.clone();
+    let connected_endpoint_ids: Vec<String> = peers.iter().map(|p| p.endpoint_id.clone()).collect();
     let ended = st.ended_tx.borrow().clone();
     let snap = HostSnapshot {
         running: running && ended.is_none(),
@@ -1056,6 +1244,8 @@ async fn publish_snapshot(st: &Arc<SharedHost>, running: bool) {
         broadcast_pps: st.bcast_pps.load(Ordering::Relaxed),
         reachability,
         peers: peer_views,
+        discovered_peers,
+        connected_endpoint_ids,
     };
     let _ = st.snapshot_tx.send(snap);
 }
@@ -1101,6 +1291,7 @@ mod tests {
                 takeover: false,
                 wintun_path: None,
                 control_plane: None,
+                stun_servers: None,
                 key_store: Some(ks),
             },
             Some(host_tun),
@@ -1142,6 +1333,7 @@ mod tests {
                 lan_key: Some(owner_lan_key.clone()),
                 wintun_path: None,
                 control_plane: None,
+                stun_servers: None,
                 direct_override: Some(DirectDialTarget {
                     addr: host_addr.clone(),
                     ticket: make_ticket("u_owner", "owner"),
@@ -1161,6 +1353,7 @@ mod tests {
                 lan_key: Some("b".repeat(64)),
                 wintun_path: None,
                 control_plane: None,
+                stun_servers: None,
                 direct_override: Some(DirectDialTarget {
                     addr: host_addr,
                     ticket: make_ticket("u_alice", "alice"),
@@ -1366,6 +1559,7 @@ mod tests {
                 takeover: false,
                 wintun_path: None,
                 control_plane: None,
+                stun_servers: None,
                 key_store: Some(ks),
             },
             Some(tun),
@@ -1392,6 +1586,7 @@ mod tests {
                 lan_key: None,
                 wintun_path: None,
                 control_plane: None,
+                stun_servers: None,
                 direct_override: Some(DirectDialTarget {
                     addr: host.endpoint_addr(),
                     ticket,
@@ -1458,6 +1653,7 @@ mod tests {
                 lan_key: None,
                 wintun_path: None,
                 control_plane: None,
+                stun_servers: None,
                 direct_override: Some(DirectDialTarget {
                     addr: h2.endpoint_addr(),
                     ticket: ticket(&sk, "gw_lan_one", "u_owner"),
@@ -1647,6 +1843,7 @@ mod tests {
                     api: GizletApi::new(&base).unwrap(),
                     token: "token".into(),
                 }),
+                stun_servers: Some(vec![]),
                 key_store: Some(ks),
             },
             Some(tun),
@@ -1672,10 +1869,390 @@ mod tests {
         // Stopping a taken-over host leaves the other computer's endpoint record alone.
         host.stop().await;
         let requests = seen.lock().unwrap().clone();
-        assert_eq!(requests.len(), 2, "{requests:?}");
+        let puts: Vec<&String> = requests.iter().filter(|r| r.starts_with("PUT ")).collect();
+        assert_eq!(puts.len(), 2, "{requests:?}");
         assert!(
-            requests.iter().all(|r| r.starts_with("PUT ")),
+            !requests.iter().any(|r| r.starts_with("DELETE ")),
             "{requests:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn stun_peer_discovery_and_same_socket_udp_hole_punching_end_to_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (sk, ks) = test_keys();
+        let mock_stun = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let stun_addr = mock_stun.local_addr().unwrap();
+        let seen_stun_ports = Arc::new(std::sync::Mutex::new(Vec::<u16>::new()));
+        let stun_ports_bg = seen_stun_ports.clone();
+        let stun_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            loop {
+                let Ok((n, from)) = mock_stun.recv_from(&mut buf).await else {
+                    break;
+                };
+                if n >= 20 && crate::stun::is_stun_packet(&buf[..n]) {
+                    let txid: [u8; 12] = buf[8..20].try_into().unwrap();
+                    stun_ports_bg.lock().unwrap().push(from.port());
+                    let synth =
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), from.port());
+                    let resp = crate::stun::build_binding_response(txid, synth);
+                    let _ = mock_stun.send_to(&resp, from).await;
+                }
+            }
+        });
+
+        // Optional probe socket bound on a real local non-loopback IPv4 so we can observe an
+        // actual same-socket `\0GZPUNCH` datagram sent by `punch_unconnected_peers`.
+        let punch_probe = crate::discovery::local_socket_addrs(1, None)
+            .into_iter()
+            .find_map(|sa| match sa {
+                SocketAddr::V4(v4) => std::net::UdpSocket::bind((*v4.ip(), 0)).ok(),
+                SocketAddr::V6(_) => None,
+            })
+            .and_then(|s| {
+                s.set_nonblocking(true).ok()?;
+                tokio::net::UdpSocket::from_std(s).ok()
+            });
+        let probe_addr = punch_probe.as_ref().and_then(|s| s.local_addr().ok());
+
+        #[derive(Default)]
+        struct CpState {
+            host_endpoint_id: String,
+            host_direct_addrs: Vec<String>,
+            host_connect_addr: String,
+            peers: Vec<GatewayPeerEndpoint>,
+            deleted_peer_queries: Vec<String>,
+        }
+        let cp_state = Arc::new(std::sync::Mutex::new(CpState::default()));
+        if let Some(pa) = probe_addr {
+            cp_state.lock().unwrap().peers.push(GatewayPeerEndpoint {
+                user_id: "u_probe".into(),
+                handle: Some("probe".into()),
+                name: "Probe Handheld".into(),
+                client: "gizlet-os".into(),
+                endpoint_id: "probe_unconnected_ep".into(),
+                direct_addrs: vec![pa.to_string()],
+                seen_at: "2026-12-22T00:00:00Z".into(),
+            });
+        }
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let cp_bg = cp_state.clone();
+        let ticket_sk = sk.clone();
+        let cp_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos);
+                        let head = String::from_utf8_lossy(&buf[..pos]);
+                        content_len = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                    }
+                    if let Some(pos) = header_end
+                        && buf.len() >= pos + 4 + content_len
+                    {
+                        break;
+                    }
+                }
+                let head_end = header_end.unwrap_or(buf.len());
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let body_bytes = if head_end + 4 <= buf.len() {
+                    &buf[head_end + 4..]
+                } else {
+                    &[]
+                };
+                let req_line = head.lines().next().unwrap_or_default();
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or_default();
+                let path = parts.next().unwrap_or_default();
+
+                let (status, resp_body) = match (method, path) {
+                    ("PUT", p) if p.ends_with("/endpoint") => {
+                        let v: serde_json::Value =
+                            serde_json::from_slice(body_bytes).unwrap_or_default();
+                        let mut st = cp_bg.lock().unwrap();
+                        st.host_endpoint_id =
+                            v["endpoint_id"].as_str().unwrap_or_default().to_string();
+                        st.host_direct_addrs = v["direct_addrs"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|x| x.as_str().map(String::from))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let body = serde_json::json!({
+                            "subnet_v4": "10.199.4.0/24",
+                            "max_devices": 32,
+                            "rev": 1,
+                            "owner_user_id": "u_owner",
+                            "shared": false,
+                            "kicked": [],
+                            "peers": st.peers,
+                        })
+                        .to_string();
+                        (200, body)
+                    }
+                    ("GET", p) if p.ends_with("/peers") => {
+                        let st = cp_bg.lock().unwrap();
+                        let body = serde_json::json!({
+                            "gateway_id": "gw_punch_e2e",
+                            "rev": 1,
+                            "ttl_seconds": 120,
+                            "peers": st.peers,
+                        })
+                        .to_string();
+                        (200, body)
+                    }
+                    ("POST", p) if p.ends_with("/connect") => {
+                        let v: serde_json::Value =
+                            serde_json::from_slice(body_bytes).unwrap_or_default();
+                        let mut st = cp_bg.lock().unwrap();
+                        let peer_ep = v["endpoint_id"].as_str().unwrap_or_default().to_string();
+                        let peer_addrs: Vec<String> = v["direct_addrs"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|x| x.as_str().map(String::from))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !peer_ep.is_empty() && !peer_addrs.is_empty() {
+                            st.peers.retain(|p| p.endpoint_id != peer_ep);
+                            st.peers.push(GatewayPeerEndpoint {
+                                user_id: "u_alice".into(),
+                                handle: Some("alice".into()),
+                                name: "Alice".into(),
+                                client: "gizlet-os".into(),
+                                endpoint_id: peer_ep.clone(),
+                                direct_addrs: peer_addrs.clone(),
+                                seen_at: "2026-12-22T00:00:01Z".into(),
+                            });
+                        }
+                        let body = serde_json::json!({
+                            "gateway": {
+                                "id": "gw_punch_e2e",
+                                "name": "Punch LAN",
+                                "owner_user_id": "u_owner",
+                                "shared": false,
+                                "endpoint_id": st.host_endpoint_id,
+                                "direct_addrs": [st.host_connect_addr],
+                            },
+                            "ticket": ticket(&ticket_sk, "gw_punch_e2e", "u_alice"),
+                            "peer": {
+                                "gateway_id": "gw_punch_e2e",
+                                "endpoint_id": peer_ep,
+                                "direct_addrs": peer_addrs,
+                                "seen_at": "2026-12-22T00:00:01Z",
+                                "expires_at": "2026-12-22T00:02:01Z",
+                                "ttl_seconds": 120,
+                            }
+                        })
+                        .to_string();
+                        (200, body)
+                    }
+                    ("PUT", p) if p.ends_with("/peers/me") => {
+                        let v: serde_json::Value =
+                            serde_json::from_slice(body_bytes).unwrap_or_default();
+                        let body = serde_json::json!({
+                            "gateway_id": "gw_punch_e2e",
+                            "endpoint_id": v["endpoint_id"].as_str().unwrap_or_default(),
+                            "direct_addrs": v["direct_addrs"],
+                            "seen_at": "2026-12-22T00:00:02Z",
+                            "expires_at": "2026-12-22T00:02:02Z",
+                            "ttl_seconds": 120,
+                        })
+                        .to_string();
+                        (200, body)
+                    }
+                    ("DELETE", p) if p.contains("/peers/me") => {
+                        cp_bg
+                            .lock()
+                            .unwrap()
+                            .deleted_peer_queries
+                            .push(p.to_string());
+                        (204, String::new())
+                    }
+                    ("DELETE", p) if p.contains("/endpoint") => (204, String::new()),
+                    _ => (404, "{}".into()),
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status} OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        // 1. Start Host with mock STUN + mock control plane.
+        let net = LanNet::new(4);
+        let (host_tun, _host_os_tx, mut host_os_rx) = TunDevice::channel_pair("host-punch");
+        let host = start_host(
+            HostConfig {
+                net,
+                gateway_id: "gw_punch_e2e".into(),
+                gateway_name: "Punch LAN".into(),
+                owner_user_id: "u_owner".into(),
+                hostname: "Desk".into(),
+                max_devices: 32,
+                rev: 1,
+                shared: false,
+                bind_port: None,
+                extra_public_addrs: vec![],
+                takeover: false,
+                wintun_path: None,
+                control_plane: Some(HostControlPlane {
+                    api: GizletApi::new(&base).unwrap(),
+                    token: "host-tok".into(),
+                }),
+                stun_servers: Some(vec![stun_addr.to_string()]),
+                key_store: Some(ks),
+            },
+            Some(host_tun),
+        )
+        .await
+        .unwrap();
+
+        let host_v4_port = host.shared.transport.v4_port();
+        let expected_host_pub = format!("203.0.113.10:{host_v4_port}");
+        assert!(
+            seen_stun_ports.lock().unwrap().contains(&host_v4_port),
+            "host STUN probe must originate from its exact QUIC UDP port"
+        );
+        assert_eq!(
+            host.snapshot().reachability.stun_addrs,
+            vec![expected_host_pub.clone()]
+        );
+        assert!(!host.snapshot().reachability.lan_only);
+        assert!(
+            cp_state
+                .lock()
+                .unwrap()
+                .host_direct_addrs
+                .contains(&expected_host_pub),
+            "host must publish STUN public endpoint to control plane"
+        );
+        // Point mock /connect response at the Host's exact bound loopback port so the local
+        // client connects directly through UdpPunchTransport.
+        cp_state.lock().unwrap().host_connect_addr = format!("127.0.0.1:{host_v4_port}");
+
+        // 2. Verify Host sends `\0GZPUNCH` from its exact bound UDP port to the unconnected probe peer.
+        if let Some(probe_sock) = punch_probe {
+            let mut buf = [0u8; 64];
+            let (n, from) =
+                tokio::time::timeout(Duration::from_secs(4), probe_sock.recv_from(&mut buf))
+                    .await
+                    .expect("host should punch unconnected discovered peer")
+                    .unwrap();
+            assert_eq!(&buf[..n], crate::stun::PUNCH_MAGIC);
+            assert_eq!(from.port(), host_v4_port);
+        }
+
+        // 3. Start Client with mock STUN + mock control plane (no direct_override!).
+        let (c_tun, c_os_tx, _c_os_rx) = TunDevice::channel_pair("client-punch");
+        let client = start_client(
+            ClientConfig {
+                gateway_id: "gw_punch_e2e".into(),
+                hostname: "r36-alice".into(),
+                lan_key: None,
+                wintun_path: None,
+                control_plane: Some(crate::client::ClientControlPlane {
+                    api: GizletApi::new(&base).unwrap(),
+                    token: "client-tok".into(),
+                }),
+                stun_servers: Some(vec![stun_addr.to_string()]),
+                direct_override: None,
+            },
+            Some(c_tun),
+        )
+        .await
+        .unwrap();
+
+        let mut csub = client.subscribe();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while csub.borrow().state != "connected" {
+                csub.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        // Client discovered its public address via STUN on its own socket and reported it on /connect.
+        let csnap = client.snapshot();
+        assert_eq!(csnap.public_addrs.len(), 1, "{csnap:?}");
+        assert!(csnap.public_addrs[0].starts_with("203.0.113.10:"));
+        assert!(
+            cp_state
+                .lock()
+                .unwrap()
+                .peers
+                .iter()
+                .any(|p| p.direct_addrs.contains(&csnap.public_addrs[0])),
+            "client should report its STUN public endpoint inline on POST /connect"
+        );
+
+        // Verify real IPv4 TUN traffic flows over the UdpPunchTransport QUIC tunnel.
+        let cip: Ipv4Addr = csnap.ipv4.split('/').next().unwrap().parse().unwrap();
+        let pkt = build_udp_ipv4(cip, 5555, net.gateway(), 27312, b"punched-ok").unwrap();
+        c_os_tx.send(Bytes::from(pkt)).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), host_os_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got[28..], b"punched-ok");
+
+        // Trigger Host peer poll and confirm discovered_peers exposes Alice's reported public endpoint.
+        assert!(poll_discovered_peers(&host.shared).await);
+        publish_snapshot(&host.shared, true).await;
+        assert!(
+            host.snapshot()
+                .discovered_peers
+                .iter()
+                .any(|p| p.handle.as_deref() == Some("alice")
+                    && p.direct_addrs.contains(&csnap.public_addrs[0]))
+        );
+
+        // Clean client disconnect sends DELETE /peers/me?endpoint_id=...
+        client.stop().await;
+        assert!(
+            cp_state
+                .lock()
+                .unwrap()
+                .deleted_peer_queries
+                .iter()
+                .any(|q| q.starts_with("/api/v1/gateways/gw_punch_e2e/peers/me?endpoint_id=")),
+            "client stop must clear its peer endpoint on gizlet.io"
+        );
+
+        host.stop().await;
+        cp_task.abort();
+        stun_task.abort();
     }
 }

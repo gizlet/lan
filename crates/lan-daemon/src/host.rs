@@ -132,6 +132,7 @@ pub async fn run(args: HostArgs) -> i32 {
                 api,
                 token: args.token.clone(),
             }),
+            stun_servers: None,
             key_store: None,
         },
         None,

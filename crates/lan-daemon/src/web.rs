@@ -11,6 +11,7 @@
 //!   same-origin `Origin`.
 //! - `no-store`, `nosniff`, no framing, and a CSP that only lets the inlined page talk to itself.
 
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
@@ -35,6 +36,20 @@ use tokio::sync::watch;
 use tracing::info;
 
 const STATUS_HTML: &str = include_str!("../../../web/dist/index.html");
+
+/// One member peer endpoint read from gizlet.io, annotated with whether it is currently connected.
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoveredPeerStatus {
+    pub user_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    pub name: String,
+    pub client: String,
+    pub endpoint_id: String,
+    pub direct_addrs: Vec<String>,
+    pub seen_at: String,
+    pub connected: bool,
+}
 
 /// What `/api/status` and `/ws` report.
 #[derive(Debug, Clone, Serialize)]
@@ -67,6 +82,8 @@ pub struct HostStatus {
     /// Devices online, without this computer. `lan_key` is only set for the Gateway owner's own
     /// handhelds.
     pub peers: Vec<PeerInfo>,
+    /// Active member peer endpoints reported to gizlet.io for zero-relay UDP hole-punching.
+    pub discovered_peers: Vec<DiscoveredPeerStatus>,
 }
 
 #[derive(Clone)]
@@ -89,6 +106,25 @@ impl StatusPage {
 
     fn status(&self, snap: &HostSnapshot) -> HostStatus {
         let net = LanNet::new(snap.net);
+        let connected_ids: HashSet<&str> = snap
+            .connected_endpoint_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let discovered_peers = snap
+            .discovered_peers
+            .iter()
+            .map(|p| DiscoveredPeerStatus {
+                user_id: p.user_id.clone(),
+                handle: p.handle.clone(),
+                name: p.name.clone(),
+                client: p.client.clone(),
+                endpoint_id: p.endpoint_id.clone(),
+                direct_addrs: p.direct_addrs.clone(),
+                seen_at: p.seen_at.clone(),
+                connected: connected_ids.contains(p.endpoint_id.as_str()),
+            })
+            .collect();
         HostStatus {
             version: env!("CARGO_PKG_VERSION"),
             state: if snap.running { "running" } else { "ended" },
@@ -111,6 +147,7 @@ impl StatusPage {
             broadcast_pps: snap.broadcast_pps,
             reachability: snap.reachability.clone(),
             peers: snap.peers.clone(),
+            discovered_peers,
         }
     }
 
@@ -280,6 +317,7 @@ mod tests {
                 takeover: false,
                 wintun_path: None,
                 control_plane: None,
+                stun_servers: None,
                 key_store: None,
             },
             Some(tun),

@@ -101,6 +101,41 @@ pub struct KickedEntry {
     pub kicked_at: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayPeerEndpoint {
+    pub user_id: String,
+    #[serde(default)]
+    pub handle: Option<String>,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub client: String,
+    pub endpoint_id: String,
+    #[serde(default)]
+    pub direct_addrs: Vec<String>,
+    #[serde(default)]
+    pub seen_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayPeersResponse {
+    pub gateway_id: String,
+    pub rev: u32,
+    pub ttl_seconds: u64,
+    #[serde(default)]
+    pub peers: Vec<GatewayPeerEndpoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerRegistrationResponse {
+    pub gateway_id: String,
+    pub endpoint_id: String,
+    pub direct_addrs: Vec<String>,
+    pub seen_at: String,
+    pub expires_at: String,
+    pub ttl_seconds: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EndpointUpsertResponse {
     pub subnet_v4: String,
@@ -109,6 +144,8 @@ pub struct EndpointUpsertResponse {
     pub owner_user_id: String,
     pub shared: bool,
     pub kicked: Vec<KickedEntry>,
+    #[serde(default)]
+    pub peers: Vec<GatewayPeerEndpoint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +162,8 @@ pub struct ConnectGatewayInfo {
 pub struct ConnectResponse {
     pub gateway: ConnectGatewayInfo,
     pub ticket: String,
+    #[serde(default)]
+    pub peer: Option<PeerRegistrationResponse>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -399,13 +438,84 @@ impl GizletApi {
         token: &str,
         gateway_id: &str,
     ) -> Result<ConnectResponse, ApiError> {
+        self.connect_with_peer(token, gateway_id, None, &[]).await
+    }
+
+    pub async fn connect_with_peer(
+        &self,
+        token: &str,
+        gateway_id: &str,
+        endpoint_id: Option<&str>,
+        direct_addrs: &[String],
+    ) -> Result<ConnectResponse, ApiError> {
+        let body = match endpoint_id {
+            Some(ep) if !direct_addrs.is_empty() => serde_json::json!({
+                "endpoint_id": ep,
+                "direct_addrs": direct_addrs,
+            }),
+            _ => serde_json::json!({}),
+        };
         let res = self
             .http
             .post(self.url(&format!("/api/v1/gateways/{gateway_id}/connect")))
             .bearer_auth(token)
-            .json(&serde_json::json!({}))
+            .json(&body)
             .send()
             .await?;
         Self::decode_json(res).await
+    }
+
+    pub async fn list_peers(
+        &self,
+        token: &str,
+        gateway_id: &str,
+    ) -> Result<GatewayPeersResponse, ApiError> {
+        let res = self
+            .http
+            .get(self.url(&format!("/api/v1/gateways/{gateway_id}/peers")))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        Self::decode_json(res).await
+    }
+
+    pub async fn put_peer_endpoint(
+        &self,
+        token: &str,
+        gateway_id: &str,
+        endpoint_id: &str,
+        direct_addrs: &[String],
+    ) -> Result<PeerRegistrationResponse, ApiError> {
+        let res = self
+            .http
+            .put(self.url(&format!("/api/v1/gateways/{gateway_id}/peers/me")))
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "endpoint_id": endpoint_id,
+                "direct_addrs": direct_addrs,
+            }))
+            .send()
+            .await?;
+        Self::decode_json(res).await
+    }
+
+    pub async fn delete_peer_endpoint(
+        &self,
+        token: &str,
+        gateway_id: &str,
+        endpoint_id: Option<&str>,
+    ) -> Result<(), ApiError> {
+        let mut path = format!("/api/v1/gateways/{gateway_id}/peers/me");
+        if let Some(ep) = endpoint_id {
+            path.push_str("?endpoint_id=");
+            path.push_str(ep);
+        }
+        let res = self
+            .http
+            .delete(self.url(&path))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        Self::check_empty(res).await
     }
 }

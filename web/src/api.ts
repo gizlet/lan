@@ -21,6 +21,19 @@ export interface DirectReachability {
   lan_only: boolean;
   udp_port?: number;
   direct_addrs: string[];
+  stun_addrs?: string[];
+}
+
+/** One active member's reported UDP endpoint read from gizlet.io for hole-punching. */
+export interface DiscoveredPeer {
+  user_id: string;
+  handle?: string;
+  name: string;
+  client: string;
+  endpoint_id: string;
+  direct_addrs: string[];
+  seen_at: string;
+  connected: boolean;
 }
 
 /** `GET /api/status` and every `/ws` message. */
@@ -46,6 +59,7 @@ export interface HostStatus {
   broadcast_pps: number;
   reachability: DirectReachability;
   peers: PeerInfo[];
+  discovered_peers?: DiscoveredPeer[];
 }
 
 export async function fetchStatus(): Promise<HostStatus> {

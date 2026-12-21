@@ -37,6 +37,14 @@ export interface Strings {
   pathV6: string;
   pathV4: string;
   noDevices: string;
+  discoveredTitle: string;
+  discoveredClient: string;
+  discoveredEndpoints: string;
+  discoveredState: string;
+  discoveredSeen: string;
+  stateConnected: string;
+  statePunching: string;
+  noDiscovered: string;
   localOnly: string;
   offline: string;
   ended: Record<string, string>;
@@ -58,7 +66,7 @@ const zhCN: Strings = {
   reachV4: "公网 IPv4",
   reachLan: "仅家里网络",
   lanOnlyHint: (port) =>
-    `外网的掌机连不进来。打开路由器的 UPnP 或 IPv6，或者把 UDP ${port} 转发到这台电脑。`,
+    `尚未探测到公网 UDP 端点（STUN / IPv6 / UPnP）。请检查外网 UDP 连通性，或在路由器开启 UPnP / IPv6，或将 UDP ${port} 转发到这台电脑。`,
   online: "在线设备",
   sent: "发出",
   received: "收到",
@@ -75,6 +83,14 @@ const zhCN: Strings = {
   pathV6: "直连 · IPv6",
   pathV4: "直连 · IPv4",
   noDevices: "还没有设备连进来。在掌机的 设置 → 虚拟局域网 里选这个局域网就能连。",
+  discoveredTitle: "成员公网端点（UDP 打洞）",
+  discoveredClient: "客户端",
+  discoveredEndpoints: "上报的公网 / 直连地址",
+  discoveredState: "状态",
+  discoveredSeen: "最近上报",
+  stateConnected: "已直连",
+  statePunching: "正在打洞",
+  noDiscovered: "暂无成员上报公网端点。掌机开启虚拟局域网后会自动通过 STUN 上报，网关将定时向这些地址发送打洞包。",
   localOnly: "只能在这台电脑上打开",
   offline: "连不上这个局域网的 gizlet-lan，它可能已经停止托管。",
   ended: {
@@ -100,7 +116,7 @@ const zhTW: Strings = {
   reachV4: "公網 IPv4",
   reachLan: "僅家中網路",
   lanOnlyHint: (port) =>
-    `外網的掌機連不進來。開啟路由器的 UPnP 或 IPv6，或把 UDP ${port} 轉送到這台電腦。`,
+    `尚未偵測到公網 UDP 端點（STUN / IPv6 / UPnP）。請檢查外網 UDP 連線，或在路由器開啟 UPnP / IPv6，或將 UDP ${port} 轉送到這台電腦。`,
   online: "線上裝置",
   sent: "送出",
   received: "接收",
@@ -117,6 +133,14 @@ const zhTW: Strings = {
   pathV6: "直連 · IPv6",
   pathV4: "直連 · IPv4",
   noDevices: "還沒有裝置連進來。在掌機的 設定 → 虛擬區域網路 裡選這個區域網路就能連上。",
+  discoveredTitle: "成員公網端點（UDP 打洞）",
+  discoveredClient: "用戶端",
+  discoveredEndpoints: "上報的公網 / 直連位址",
+  discoveredState: "狀態",
+  discoveredSeen: "最近上報",
+  stateConnected: "已直連",
+  statePunching: "打洞中",
+  noDiscovered: "尚無成員上報公網端點。掌機開啟虛擬區域網路後會自動透過 STUN 上報，閘道會定時向這些位址送出打洞封包。",
   localOnly: "只能在這台電腦上開啟",
   offline: "連不上這個區域網路的 gizlet-lan，可能已經停止託管。",
   ended: {
@@ -142,7 +166,7 @@ const en: Strings = {
   reachV4: "Public IPv4",
   reachLan: "Home network only",
   lanOnlyHint: (port) =>
-    `Handhelds outside your home network can't connect. Turn on UPnP or IPv6 on your router, or forward UDP ${port} to this computer.`,
+    `No public UDP endpoint detected via STUN, IPv6, or UPnP. Check outbound UDP access, turn on UPnP or IPv6 on your router, or forward UDP ${port} to this computer.`,
   online: "Devices online",
   sent: "Sent",
   received: "Received",
@@ -159,6 +183,14 @@ const en: Strings = {
   pathV6: "Direct · IPv6",
   pathV4: "Direct · IPv4",
   noDevices: "No devices yet. On a handheld, pick this LAN in Settings → Virtual LAN.",
+  discoveredTitle: "Member public endpoints (UDP hole-punching)",
+  discoveredClient: "Client",
+  discoveredEndpoints: "Reported public / direct addresses",
+  discoveredState: "State",
+  discoveredSeen: "Last seen",
+  stateConnected: "Connected",
+  statePunching: "Punching",
+  noDiscovered: "No member endpoints reported yet. Handhelds report their STUN endpoint when joining, and this gateway punches unconnected addresses.",
   localOnly: "Opens only on this computer",
   offline: "Can't reach this LAN's gizlet-lan. It may have stopped hosting.",
   ended: {
@@ -184,7 +216,7 @@ const ja: Strings = {
   reachV4: "グローバル IPv4",
   reachLan: "家庭内ネットワークのみ",
   lanOnlyHint: (port) =>
-    `家の外のハンドヘルドは接続できません。ルーターの UPnP か IPv6 を有効にするか、UDP ${port} をこのコンピュータに転送してください。`,
+    `STUN・IPv6・UPnP によるグローバル UDP エンドポイントを検出できませんでした。外部 UDP 通信を確認するか、ルーターで UPnP / IPv6 を有効にし、または UDP ${port} を転送してください。`,
   online: "オンラインの端末",
   sent: "送信",
   received: "受信",
@@ -201,6 +233,14 @@ const ja: Strings = {
   pathV6: "直接 · IPv6",
   pathV4: "直接 · IPv4",
   noDevices: "まだ端末が接続していません。ハンドヘルドの 設定 → 仮想 LAN でこの LAN を選んでください。",
+  discoveredTitle: "メンバーの公開エンドポイント（UDP ホールパンチ）",
+  discoveredClient: "クライアント",
+  discoveredEndpoints: "報告された公開 / 直接アドレス",
+  discoveredState: "状態",
+  discoveredSeen: "最終報告",
+  stateConnected: "接続済み",
+  statePunching: "ホールパンチ中",
+  noDiscovered: "報告されたメンバーエンドポイントはまだありません。ハンドヘルドが仮想 LAN に接続すると STUN 経由で自動報告され、ゲートウェイが定期的にパンチパケットを送信します。",
   localOnly: "このコンピュータでのみ開けます",
   offline: "この LAN の gizlet-lan に接続できません。ホストが停止した可能性があります。",
   ended: {

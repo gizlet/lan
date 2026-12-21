@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { fetchStatus, streamStatus, type HostStatus, type PeerInfo } from "./api";
+import { fetchStatus, streamStatus, type DiscoveredPeer, type HostStatus, type PeerInfo } from "./api";
 import { LANGS, STRINGS, initialLang, type Lang, type Strings } from "./i18n";
 
 function formatRate(bps: number): string {
@@ -34,6 +34,18 @@ function pathLabel(p: PeerInfo, t: Strings): { text: string; kind: string } {
   }
 }
 
+function formatSeen(iso: string): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleTimeString([], { hour12: false });
+}
+
+function peerMemberLabel(p: DiscoveredPeer): string {
+  if (p.handle) return `@${p.handle}`;
+  return p.name || p.user_id;
+}
+
 export function App() {
   const [lang, setLang] = useState<Lang>(() => initialLang(location.search, navigator.languages ?? [navigator.language]));
   const [status, setStatus] = useState<HostStatus | null>(null);
@@ -61,6 +73,14 @@ export function App() {
 
   const peers = useMemo(
     () => (status?.peers ?? []).filter((p) => p.role !== "gateway").sort((a, b) => ipOrder(a.ipv4) - ipOrder(b.ipv4)),
+    [status],
+  );
+  const discoveredPeers = useMemo(
+    () =>
+      [...(status?.discovered_peers ?? [])].sort((a, b) => {
+        if (a.connected !== b.connected) return a.connected ? -1 : 1;
+        return b.seen_at.localeCompare(a.seen_at);
+      }),
     [status],
   );
 
@@ -175,6 +195,48 @@ export function App() {
                 </tbody>
               </table>
             </div>
+
+            <section className="section" aria-label={t.discoveredTitle}>
+              <h2 className="section-title">{t.discoveredTitle}</h2>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>{t.account}</th>
+                      <th>{t.discoveredClient}</th>
+                      <th>{t.discoveredEndpoints}</th>
+                      <th>{t.discoveredState}</th>
+                      <th>{t.discoveredSeen}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {discoveredPeers.map((dp) => (
+                      <tr key={dp.endpoint_id}>
+                        <td>
+                          <b>{peerMemberLabel(dp)}</b>
+                          {dp.handle && dp.name && dp.name !== dp.handle && <span className="muted"> · {dp.name}</span>}
+                        </td>
+                        <td className="mono muted">{dp.client || "—"}</td>
+                        <td className="mono wrap">{dp.direct_addrs.join(" · ") || "—"}</td>
+                        <td>
+                          <span className={`path ${dp.connected ? "lan" : "punch"}`}>
+                            {dp.connected ? t.stateConnected : t.statePunching}
+                          </span>
+                        </td>
+                        <td className="mono muted">{formatSeen(dp.seen_at)}</td>
+                      </tr>
+                    ))}
+                    {discoveredPeers.length === 0 && (
+                      <tr>
+                        <td colSpan={5} className="none">
+                          {t.noDiscovered}
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
 
             <p className="foot">
               {t.localOnly} · 127.0.0.1:{status.status_port} · gizlet-lan {status.version}

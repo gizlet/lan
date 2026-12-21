@@ -14,8 +14,10 @@ pub mod host;
 pub mod ipv4;
 pub mod pool;
 pub mod protocol;
+pub mod stun;
 pub mod ticket;
 pub mod tun;
+pub mod udp_transport;
 
 use std::sync::Once;
 
