@@ -51,7 +51,9 @@ jobs:
         `gizlet-lan serve` starts and stops over IPC. Pay particular attention to:
         (1) JWT EdDSA ticket verification (signature, typ, aud, gw, sub, exp,
         role/owner checks) and peer authorization; (2) shared-gateway TCP port
-        22/80 ingress blocking including IPv4 header length and fragment edge
+        80 ingress blocking (TCP 22 SSH is intentionally allowed because it is
+        disabled by default and authenticated) including IPv4 header length and
+        fragment edge
         cases; (3) IPC Unix socket / Windows Named Pipe authentication and
         permissions, and validation of host_start fields before they become a
         child process's arguments and environment; (4) the status page's

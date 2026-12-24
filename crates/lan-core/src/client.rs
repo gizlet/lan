@@ -1,5 +1,5 @@
 //! Star-topology Client runtime: single O(1) direct Iroh connection (`RelayMode::Disabled`),
-//! zero-fragmentation MTU 1150 TUN, built-in shared-gateway TCP 22/80 ingress filter,
+//! zero-fragmentation MTU 1150 TUN, built-in shared-gateway TCP 80 ingress filter,
 //! macOS broadcast->unicast rewrite, discovery reflector, and exponential-backoff auto-reconnect.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -876,7 +876,7 @@ async fn run_single_session(
                     let Some(hdr) = parse_ipv4(&pkt) else {
                         continue;
                     };
-                    // Shared Gateway protection: block inbound TCP 22 & 80 before writing to TUN.
+                    // Shared Gateway protection: block inbound TCP 80 before writing to TUN (TCP 22 SSH is allowed).
                     if shared && should_drop_shared_ingress(&pkt) {
                         continue;
                     }
