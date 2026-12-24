@@ -1437,25 +1437,35 @@ mod tests {
                 .is_err()
         );
 
-        // 3. Shared Gateway port guard: Alice -> Owner TCP:22 & TCP:80 dropped; TCP:443 allowed.
+        // 3. Shared Gateway port guard: Alice -> Owner TCP:80 dropped; TCP:22 & TCP:443 allowed.
         c2_os_tx
-            .send(Bytes::from(build_tcp_ipv4(ip2, 40000, ip1, 22)))
+            .send(Bytes::from(build_tcp_ipv4(ip2, 40000, ip1, 80)))
             .await
             .unwrap();
         c2_os_tx
-            .send(Bytes::from(build_tcp_ipv4(ip2, 40001, ip1, 80)))
+            .send(Bytes::from(build_tcp_ipv4(ip2, 40001, ip1, 22)))
             .await
             .unwrap();
         c2_os_tx
             .send(Bytes::from(build_tcp_ipv4(ip2, 40002, ip1, 443)))
             .await
             .unwrap();
-        let got_c1 = tokio::time::timeout(Duration::from_secs(5), c1_os_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let (_, dport) = transport_ports(&parse_ipv4(&got_c1).unwrap(), &got_c1).unwrap();
-        assert_eq!(dport, 443);
+        let mut allowed_ports = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let got_c1 = tokio::time::timeout(Duration::from_secs(5), c1_os_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let (_, dport) = transport_ports(&parse_ipv4(&got_c1).unwrap(), &got_c1).unwrap();
+            allowed_ports.push(dport);
+        }
+        allowed_ports.sort_unstable();
+        assert_eq!(allowed_ports, vec![22, 443]);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), c1_os_rx.recv())
+                .await
+                .is_err()
+        );
 
         // 4. Broadcast from Host -> both clients receive it.
         let bcast = build_udp_ipv4(gw, 55435, net.broadcast(), 55435, b"retroarch").unwrap();

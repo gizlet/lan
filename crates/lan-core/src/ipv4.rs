@@ -112,8 +112,9 @@ pub fn is_replicated_discovery(net: LanNet, hdr: &Ipv4Header, pkt: &[u8]) -> boo
 }
 
 /// Client-side ingress port protection on shared Gateways (`Assigned.shared == true`):
-/// blocks inbound TCP ports 22 (SSH) and 80 (plaintext HTTP) inside the TUN pipeline itself,
-/// requiring zero kernel netfilter/nftables support.
+/// blocks inbound TCP port 80 (plaintext HTTP) inside the TUN pipeline itself,
+/// requiring zero kernel netfilter/nftables support. TCP port 22 (SSH) is allowed
+/// because SSH is disabled by default on handhelds, explicitly enabled, and authenticated.
 pub fn should_drop_shared_ingress(pkt: &[u8]) -> bool {
     let Some(hdr) = parse_ipv4(pkt) else {
         return true;
@@ -125,7 +126,7 @@ pub fn should_drop_shared_ingress(pkt: &[u8]) -> bool {
     if hdr.frag_offset != 0 {
         return true;
     }
-    matches!(transport_ports(&hdr, pkt), Some((_, 22 | 80)) | None)
+    matches!(transport_ports(&hdr, pkt), Some((_, 80)) | None)
 }
 
 /// Compute standard RFC 1071 ones'-complement checksum over a byte slice.
@@ -277,7 +278,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shared_ingress_blocks_tcp_22_and_80_but_allows_443_and_games() {
+    fn shared_ingress_blocks_tcp_80_but_allows_22_443_and_games() {
         let ssh = build_tcp_ipv4(
             Ipv4Addr::new(10, 199, 0, 3),
             50000,
@@ -305,10 +306,42 @@ mod tests {
         )
         .unwrap();
 
-        assert!(should_drop_shared_ingress(&ssh));
+        assert!(!should_drop_shared_ingress(&ssh));
         assert!(should_drop_shared_ingress(&http));
         assert!(!should_drop_shared_ingress(&https));
         assert!(!should_drop_shared_ingress(&game));
+
+        // Non-initial TCP fragment must still be dropped so port 80 cannot evade inspection.
+        let mut frag = http.clone();
+        frag[6] = 0x00;
+        frag[7] = 0x01; // frag_offset = 1 (8 bytes)
+        assert!(should_drop_shared_ingress(&frag));
+
+        // Truncated TCP header must be dropped.
+        let mut truncated = vec![0u8; 22];
+        truncated[0] = 0x45;
+        truncated[2..4].copy_from_slice(&22u16.to_be_bytes());
+        truncated[9] = PROTO_TCP;
+        assert!(should_drop_shared_ingress(&truncated));
+
+        // IPv4 options (IHL = 6, 24-byte header) still inspect the real TCP destination port.
+        let build_tcp_with_opts = |dst_port: u16| {
+            let mut pkt = vec![0u8; 44];
+            pkt[0] = 0x46; // IPv4, IHL=6 (24 bytes)
+            pkt[2..4].copy_from_slice(&44u16.to_be_bytes());
+            pkt[8] = 64;
+            pkt[9] = PROTO_TCP;
+            pkt[12..16].copy_from_slice(&Ipv4Addr::new(10, 199, 0, 3).octets());
+            pkt[16..20].copy_from_slice(&Ipv4Addr::new(10, 199, 0, 2).octets());
+            pkt[24..26].copy_from_slice(&50003u16.to_be_bytes());
+            pkt[26..28].copy_from_slice(&dst_port.to_be_bytes());
+            pkt[36] = 0x50;
+            pkt[37] = 0x02;
+            recompute_checksums(&mut pkt);
+            pkt
+        };
+        assert!(should_drop_shared_ingress(&build_tcp_with_opts(80)));
+        assert!(!should_drop_shared_ingress(&build_tcp_with_opts(22)));
     }
 
     #[test]

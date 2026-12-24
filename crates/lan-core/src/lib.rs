@@ -5,7 +5,7 @@
 //! - Offline EdDSA (`gizlet-gw+jwt`) admission verification with automatic `/api/v1/lan/keys` refresh.
 //! - Star-topology pure-IPv4 (`10.199.n.0/24` per Gateway, MTU 1150) zero-fragmentation TUN router and client.
 //! - Cross-platform LAN game discovery reflection (directed broadcast, limited broadcast, multicast).
-//! - Built-in shared-Gateway TCP 22/80 ingress filtering (requires no kernel netfilter/nftables).
+//! - Built-in shared-Gateway TCP 80 ingress filtering (requires no kernel netfilter/nftables).
 
 pub mod api;
 pub mod client;

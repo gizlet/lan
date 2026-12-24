@@ -12,7 +12,7 @@
 - **Desktop supervision**: `gizlet-lan serve` starts one `gizlet-lan host --supervised` child per hosted Gateway (IPC `host_start`; the token goes in the child's environment, never on its command line or to disk). A child reports JSON lines on stdout, logs to stderr, and stops gracefully when its stdin closes. It belongs to the IPC connection that started it and stops when that connection closes.
 - **Security boundaries**:
   - Gateway enforces strict source-IP validation (drops spoofed source IPv4 packets) and per-peer broadcast/multicast rate limiting (64 pps, no loopback to sender).
-  - Client drops inbound TCP ports 22 and 80 inside the TUN packet pipeline whenever `Assigned.shared == true` (works without kernel netfilter/nftables).
+  - Client drops inbound TCP port 80 inside the TUN packet pipeline whenever `Assigned.shared == true` (works without kernel netfilter/nftables). TCP port 22 (SSH) is allowed because SSH is disabled by default on handhelds, explicitly enabled, and authenticated.
   - `lan_key` in `Peers` messages is ONLY forwarded to connections sharing the same `user_id`; the status page shows it only for the Gateway owner's own devices.
   - The status page is read-only and has no sign-in by design, like a router's own status page: it binds strictly to `127.0.0.1`, checks `Host` against DNS rebinding, requires a same-origin `Origin` for the WebSocket, sends no CORS headers, serves only `GET`/`HEAD` of `/`, `/api/status` and `/ws`, and never exposes tokens.
   - IPC `host_start` validates every field before building the child's argument vector (no shell; no value may start with `-` or contain control characters).
