@@ -432,19 +432,35 @@ fn host_label(base: &str) -> String {
         .unwrap_or_else(|| base.to_string())
 }
 
+/// Walks both `Error::source()` and `std::io::Error::get_ref()` because `io::Error::source()`
+/// skips its own custom payload, which hides `rustls::Error` when `hyper-rustls` wraps
+/// `tokio-rustls`'s `io::Error` in another `io::Error::other(...)`.
+fn find_typed_error<'a, T: std::error::Error + 'static>(
+    e: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a T> {
+    if let Some(found) = e.downcast_ref::<T>() {
+        return Some(found);
+    }
+    if let Some(io_err) = e.downcast_ref::<std::io::Error>()
+        && let Some(inner) = io_err.get_ref()
+        && let Some(found) = find_typed_error::<T>(inner)
+    {
+        return Some(found);
+    }
+    e.source().and_then(find_typed_error::<T>)
+}
+
 fn is_tls_error_chain(err: &reqwest::Error) -> bool {
-    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    let Some(root) = err.source() else {
+        return false;
+    };
+    if find_typed_error::<rustls::Error>(root).is_some() {
+        return true;
+    }
+    // Walk only `err.source()`, never the top-level `reqwest::Error` display text
+    // (which embeds the request URL and would falsely match hostnames containing "tls").
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(root);
     while let Some(e) = cur {
-        if e.is::<rustls::Error>() {
-            return true;
-        }
-        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
-            && io_err
-                .get_ref()
-                .is_some_and(|inner| inner.is::<rustls::Error>())
-        {
-            return true;
-        }
         let msg = e.to_string().to_ascii_lowercase();
         if msg.contains("certificate")
             || msg.contains("unknownissuer")
@@ -461,14 +477,9 @@ fn is_tls_error_chain(err: &reqwest::Error) -> bool {
 }
 
 fn find_loopback_dns_error(err: &reqwest::Error) -> Option<String> {
-    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
-    while let Some(e) = cur {
-        if let Some(lb) = e.downcast_ref::<LoopbackDnsError>() {
-            return Some(lb.to_string());
-        }
-        cur = e.source();
-    }
-    None
+    err.source()
+        .and_then(find_typed_error::<LoopbackDnsError>)
+        .map(ToString::to_string)
 }
 
 fn root_cause_message(err: &reqwest::Error) -> String {
@@ -496,23 +507,20 @@ fn classify_reqwest_error(err: &reqwest::Error) -> (TransportKind, bool, String)
     if let Some(lb) = find_loopback_dns_error(err) {
         return (TransportKind::DnsLoopback, true, lb);
     }
+    // Keep write-retry safety (`pre_connect`) strictly grounded in connection-establishment
+    // failure rather than diagnostic text matching, so a post-write timeout or mid-stream TLS
+    // error can never replay a non-idempotent POST.
+    let pre_connect = err.is_connect() || err.is_dns();
     if is_tls_error_chain(err) {
-        return (TransportKind::Tls, true, root_cause_message(err));
+        return (TransportKind::Tls, pre_connect, root_cause_message(err));
     }
     if err.is_dns() {
         return (TransportKind::Dns, true, root_cause_message(err));
     }
     if err.is_timeout() {
-        return (
-            TransportKind::Timeout,
-            err.is_connect(),
-            root_cause_message(err),
-        );
+        return (TransportKind::Timeout, pre_connect, root_cause_message(err));
     }
-    if err.is_connect() {
-        return (TransportKind::Network, true, root_cause_message(err));
-    }
-    (TransportKind::Network, false, root_cause_message(err))
+    (TransportKind::Network, pre_connect, root_cause_message(err))
 }
 
 fn is_mirror_gateway_status(status: StatusCode) -> bool {
@@ -586,6 +594,27 @@ impl GizletApi {
             None => None,
         };
         Self::build(base, fallback, fallback_ttl)
+    }
+
+    #[cfg(test)]
+    fn with_test_client(
+        http: Client,
+        api_base: &str,
+        fallback_api_base: Option<&str>,
+        fallback_ttl: Duration,
+    ) -> Result<Self, ApiError> {
+        let base = normalize_origin(api_base, false)?;
+        let fallback = match fallback_api_base {
+            Some(fb) => Some(normalize_origin(fb, false)?),
+            None => None,
+        };
+        Ok(Self {
+            http,
+            base,
+            fallback_base: fallback,
+            sticky_until: Arc::new(Mutex::new(None)),
+            fallback_ttl,
+        })
     }
 
     pub fn base(&self) -> &str {
@@ -1376,6 +1405,127 @@ mod tests {
         assert_eq!(p_hits.load(Ordering::SeqCst), 1);
         assert_eq!(f_hits.load(Ordering::SeqCst), 0);
         p_task.abort();
+        f_task.abort();
+    }
+
+    #[tokio::test]
+    async fn post_write_timeout_on_tls_origin_does_not_replay_write() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = listener.local_addr().unwrap();
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let p_hits = primary_hits.clone();
+        let slow_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                p_hits.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+        let (fallback_url, f_hits, f_task) = spawn_mock_http(|_| (200, "{}".into(), None)).await;
+
+        let http = Client::builder()
+            .resolve("tls.example.com", slow_addr)
+            .timeout(Duration::from_millis(150))
+            .redirect(Policy::none())
+            .build()
+            .unwrap();
+        let api = GizletApi::with_test_client(
+            http,
+            &format!("http://tls.example.com:{}", slow_addr.port()),
+            Some(&fallback_url),
+            Duration::from_secs(600),
+        )
+        .unwrap();
+
+        let err = api
+            .create_gateway("secret-tok", "Room", None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ApiError::Transport {
+                    kind: TransportKind::Timeout,
+                    ..
+                }
+            ),
+            "expected Timeout, got {err:?}"
+        );
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(f_hits.load(Ordering::SeqCst), 0);
+
+        slow_task.abort();
+        f_task.abort();
+    }
+
+    #[tokio::test]
+    async fn pre_connect_tls_handshake_failure_classifies_as_tls_and_fails_over() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_tls_addr = listener.local_addr().unwrap();
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let p_hits = primary_hits.clone();
+        let bad_tls_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                p_hits.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 512];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        let (fallback_url, f_hits, f_task) = spawn_mock_http(|_| {
+            (
+                200,
+                r#"{"id":"gw_1234567890ab","name":"Room","owner_user_id":"u1","owner_handle":"alice","owner_name":"Alice","role":"admin","status":"active","join_code":null,"accept_applies":true,"max_devices":8,"rev":1,"shared":false,"member_count":1,"pending_count":0,"online":false,"host_seen_at":null,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}"#
+                    .into(),
+                None,
+            )
+        })
+        .await;
+
+        let no_fb = GizletApi::with_test_fallback(
+            &format!("https://{bad_tls_addr}"),
+            None,
+            Duration::from_secs(600),
+        )
+        .unwrap();
+        let err = no_fb
+            .create_gateway("secret-tok", "Room", None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ApiError::Transport {
+                    kind: TransportKind::Tls,
+                    ..
+                }
+            ),
+            "expected Tls transport error, got {err:?}"
+        );
+
+        let with_fb = GizletApi::with_test_fallback(
+            &format!("https://{bad_tls_addr}"),
+            Some(&fallback_url),
+            Duration::from_secs(600),
+        )
+        .unwrap();
+        let gw = with_fb
+            .create_gateway("secret-tok", "Room", None, None)
+            .await
+            .unwrap();
+        assert_eq!(gw.id, "gw_1234567890ab");
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(f_hits.load(Ordering::SeqCst), 1);
+
+        bad_tls_task.abort();
         f_task.abort();
     }
 }
