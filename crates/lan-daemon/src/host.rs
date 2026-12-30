@@ -30,6 +30,7 @@ pub struct HostArgs {
     pub gateway_id: String,
     pub net: LanNet,
     pub api_base: String,
+    pub fallback_api_base: Option<String>,
     pub token: String,
     pub hostname: Option<String>,
     pub udp_port: u16,
@@ -70,7 +71,7 @@ fn api_failure(e: &ApiError) -> &'static str {
         }
         ApiError::Remote { status: 404, .. } => "not_found",
         ApiError::Remote { status: 409, .. } => "host_conflict",
-        ApiError::Http(_) => "network",
+        ApiError::Transport { .. } => "network",
         ApiError::BadUrl => "bad_request",
         ApiError::Remote { .. } => "api_error",
     }
@@ -82,7 +83,7 @@ pub async fn run(args: HostArgs) -> i32 {
     };
     let net = args.net;
 
-    let api = match GizletApi::new(&args.api_base) {
+    let api = match GizletApi::with_fallback(&args.api_base, args.fallback_api_base.as_deref()) {
         Ok(api) => api,
         Err(e) => return events.failed("bad_request", &e.to_string()),
     };
