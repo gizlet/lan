@@ -655,7 +655,7 @@ impl GizletApi {
         path: &str,
         token: Option<&str>,
         body: Option<&serde_json::Value>,
-    ) -> Result<reqwest::Response, reqwest::Error> {
+    ) -> Result<(StatusCode, String), reqwest::Error> {
         let mut req = self.http.request(method.clone(), format!("{base}{path}"));
         if let Some(tok) = token {
             req = req.bearer_auth(tok);
@@ -663,7 +663,13 @@ impl GizletApi {
         if let Some(json) = body {
             req = req.json(json);
         }
-        req.send().await
+        let resp = req.send().await?;
+        let status = resp.status();
+        if status.is_redirection() {
+            return Ok((status, String::new()));
+        }
+        let text = resp.text().await?;
+        Ok((status, text))
     }
 
     async fn send(
@@ -673,7 +679,7 @@ impl GizletApi {
         token: Option<&str>,
         body: Option<&serde_json::Value>,
         policy: RetryPolicy,
-    ) -> Result<reqwest::Response, ApiError> {
+    ) -> Result<(StatusCode, String), ApiError> {
         let using_sticky = self.fallback_base.is_some() && self.is_sticky_active();
         let (first, second) = match (using_sticky, self.fallback_base.as_deref()) {
             (true, Some(fb)) => (fb, Some(self.base.as_str())),
@@ -682,20 +688,20 @@ impl GizletApi {
 
         let first_attempt = self.send_once(first, &method, path, token, body).await;
         let (first_kind, first_pre_connect, first_detail) = match first_attempt {
-            Ok(resp) if resp.status().is_redirection() => (
+            Ok((status, _)) if status.is_redirection() => (
                 TransportKind::Redirect,
                 false,
-                format!("HTTP {}", resp.status().as_u16()),
+                format!("HTTP {}", status.as_u16()),
             ),
-            Ok(resp)
+            Ok((status, _))
                 if policy == RetryPolicy::Idempotent
                     && second.is_some()
-                    && is_mirror_gateway_status(resp.status()) =>
+                    && is_mirror_gateway_status(status) =>
             {
                 (
                     TransportKind::Network,
                     false,
-                    format!("HTTP {}", resp.status().as_u16()),
+                    format!("HTTP {}", status.as_u16()),
                 )
             }
             Ok(resp) => return Ok(resp),
@@ -731,7 +737,7 @@ impl GizletApi {
         );
 
         match self.send_once(alt, &method, path, token, body).await {
-            Ok(resp) if resp.status().is_redirection() => Err(ApiError::Transport {
+            Ok((status, _)) if status.is_redirection() => Err(ApiError::Transport {
                 kind: first_kind,
                 detail: format!(
                     "{}: {} ({}); {} (HTTP {})",
@@ -739,14 +745,14 @@ impl GizletApi {
                     host_label(first),
                     first_detail,
                     host_label(alt),
-                    resp.status().as_u16()
+                    status.as_u16()
                 ),
             }),
-            Ok(resp) => {
-                if !using_sticky && resp.status().as_u16() < 500 {
+            Ok((status, text)) => {
+                if !using_sticky && status.as_u16() < 500 {
                     self.set_sticky();
                 }
-                Ok(resp)
+                Ok((status, text))
             }
             Err(err2) => {
                 let (_, _, detail2) = classify_reqwest_error(&err2);
@@ -765,29 +771,26 @@ impl GizletApi {
         }
     }
 
-    async fn decode_json<T: for<'de> Deserialize<'de>>(
-        res: reqwest::Response,
+    fn decode_json<T: for<'de> Deserialize<'de>>(
+        (status, text): (StatusCode, String),
     ) -> Result<T, ApiError> {
-        let status = res.status();
         if status.is_success() {
-            return res.json().await.map_err(|e| ApiError::Transport {
+            return serde_json::from_str(&text).map_err(|e| ApiError::Transport {
                 kind: TransportKind::Network,
-                detail: format!("invalid control-plane response: {}", root_cause_message(&e)),
+                detail: format!("invalid control-plane response: {e}"),
             });
         }
-        Err(Self::parse_error(status, res).await)
+        Err(Self::parse_error(status, text))
     }
 
-    async fn check_empty(res: reqwest::Response) -> Result<(), ApiError> {
-        let status = res.status();
+    fn check_empty((status, text): (StatusCode, String)) -> Result<(), ApiError> {
         if status.is_success() {
             return Ok(());
         }
-        Err(Self::parse_error(status, res).await)
+        Err(Self::parse_error(status, text))
     }
 
-    async fn parse_error(status: StatusCode, res: reqwest::Response) -> ApiError {
-        let text = res.text().await.unwrap_or_default();
+    fn parse_error(status: StatusCode, text: String) -> ApiError {
         if let Ok(env) = serde_json::from_str::<ErrorEnvelope>(&text)
             && let Some(err) = env.error
         {
@@ -814,7 +817,7 @@ impl GizletApi {
                 RetryPolicy::Idempotent,
             )
             .await?;
-        Self::decode_json(res).await
+        Self::decode_json(res)
     }
 
     pub async fn list_my_gateways(&self, token: &str) -> Result<MyGatewaysResponse, ApiError> {
@@ -827,7 +830,7 @@ impl GizletApi {
                 RetryPolicy::Idempotent,
             )
             .await?;
-        Self::decode_json(res).await
+        Self::decode_json(res)
     }
 
     pub async fn create_gateway(
@@ -853,7 +856,7 @@ impl GizletApi {
                 RetryPolicy::PreConnectOnly,
             )
             .await?;
-        Self::decode_json(res).await
+        Self::decode_json(res)
     }
 
     pub async fn update_gateway(
@@ -872,7 +875,7 @@ impl GizletApi {
                 RetryPolicy::PreConnectOnly,
             )
             .await?;
-        Self::decode_json(res).await
+        Self::decode_json(res)
     }
 
     pub async fn delete_gateway(&self, token: &str, id: &str) -> Result<(), ApiError> {
@@ -885,7 +888,7 @@ impl GizletApi {
                 RetryPolicy::Idempotent,
             )
             .await?;
-        Self::check_empty(res).await
+        Self::check_empty(res)
     }
 
     pub async fn list_members(&self, token: &str, id: &str) -> Result<MembersResponse, ApiError> {
@@ -898,7 +901,7 @@ impl GizletApi {
                 RetryPolicy::Idempotent,
             )
             .await?;
-        Self::decode_json(res).await
+        Self::decode_json(res)
     }
 
     pub async fn apply(&self, token: &str, join_code: &str) -> Result<serde_json::Value, ApiError> {
@@ -912,7 +915,7 @@ impl GizletApi {
                 RetryPolicy::PreConnectOnly,
             )
             .await?;
-        Self::decode_json(res).await
+        Self::decode_json(res)
     }
 
     pub async fn invite(
@@ -931,7 +934,7 @@ impl GizletApi {
                 RetryPolicy::PreConnectOnly,
             )
             .await?;
-        Self::decode_json(res).await
+        Self::decode_json(res)
     }
 
     pub async fn approve_member(
@@ -950,7 +953,7 @@ impl GizletApi {
                 RetryPolicy::PreConnectOnly,
             )
             .await?;
-        Self::decode_json(res).await
+        Self::decode_json(res)
     }
 
     pub async fn remove_member(
@@ -968,7 +971,7 @@ impl GizletApi {
                 RetryPolicy::Idempotent,
             )
             .await?;
-        Self::decode_json(res).await
+        Self::decode_json(res)
     }
 
     pub async fn put_endpoint(
@@ -993,7 +996,7 @@ impl GizletApi {
                 RetryPolicy::Idempotent,
             )
             .await?;
-        Self::decode_json(res).await
+        Self::decode_json(res)
     }
 
     pub async fn delete_endpoint(
@@ -1016,7 +1019,7 @@ impl GizletApi {
                 RetryPolicy::Idempotent,
             )
             .await?;
-        Self::check_empty(res).await
+        Self::check_empty(res)
     }
 
     pub async fn connect(
@@ -1050,7 +1053,7 @@ impl GizletApi {
                 RetryPolicy::Idempotent,
             )
             .await?;
-        Self::decode_json(res).await
+        Self::decode_json(res)
     }
 
     pub async fn list_peers(
@@ -1067,7 +1070,7 @@ impl GizletApi {
                 RetryPolicy::Idempotent,
             )
             .await?;
-        Self::decode_json(res).await
+        Self::decode_json(res)
     }
 
     pub async fn put_peer_endpoint(
@@ -1090,7 +1093,7 @@ impl GizletApi {
                 RetryPolicy::Idempotent,
             )
             .await?;
-        Self::decode_json(res).await
+        Self::decode_json(res)
     }
 
     pub async fn delete_peer_endpoint(
@@ -1113,7 +1116,7 @@ impl GizletApi {
                 RetryPolicy::Idempotent,
             )
             .await?;
-        Self::check_empty(res).await
+        Self::check_empty(res)
     }
 }
 
@@ -1526,6 +1529,67 @@ mod tests {
         assert_eq!(f_hits.load(Ordering::SeqCst), 1);
 
         bad_tls_task.abort();
+        f_task.abort();
+    }
+
+    #[tokio::test]
+    async fn truncated_body_fails_over_for_idempotent_calls_but_never_replays_writes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trunc_addr = listener.local_addr().unwrap();
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let p_hits = primary_hits.clone();
+        let trunc_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                p_hits.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"keys\":",
+                        )
+                        .await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        let (fallback_url, f_hits, f_task) =
+            spawn_mock_http(|_| (200, r#"{"keys":[]}"#.into(), None)).await;
+
+        // 1. Non-idempotent POST must NOT replay on fallback when body truncates after 200 headers.
+        let api_write = GizletApi::with_test_fallback(
+            &format!("http://{trunc_addr}"),
+            Some(&fallback_url),
+            Duration::from_secs(600),
+        )
+        .unwrap();
+        let err = api_write
+            .create_gateway("secret-tok", "Room", None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ApiError::Transport {
+                kind: TransportKind::Network,
+                ..
+            }
+        ));
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(f_hits.load(Ordering::SeqCst), 0);
+
+        // 2. Idempotent GET must fail over to fallback when body truncates after 200 headers.
+        let api_read = GizletApi::with_test_fallback(
+            &format!("http://{trunc_addr}"),
+            Some(&fallback_url),
+            Duration::from_secs(600),
+        )
+        .unwrap();
+        let keys = api_read.fetch_lan_keys().await.unwrap();
+        assert!(keys.keys.is_empty());
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(f_hits.load(Ordering::SeqCst), 1);
+
+        trunc_task.abort();
         f_task.abort();
     }
 }
