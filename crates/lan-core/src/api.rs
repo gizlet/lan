@@ -668,7 +668,11 @@ impl GizletApi {
         if status.is_redirection() {
             return Ok((status, String::new()));
         }
-        let text = resp.text().await?;
+        let text = if status.is_success() {
+            resp.text().await?
+        } else {
+            resp.text().await.unwrap_or_default()
+        };
         Ok((status, text))
     }
 
@@ -1590,6 +1594,52 @@ mod tests {
         assert_eq!(f_hits.load(Ordering::SeqCst), 1);
 
         trunc_task.abort();
+        f_task.abort();
+    }
+
+    #[tokio::test]
+    async fn truncated_error_response_preserves_http_refusal_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let p_hits = primary_hits.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                p_hits.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"error\":",
+                        )
+                        .await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        let (fallback_url, f_hits, f_task) =
+            spawn_mock_http(|_| (200, r#"{"keys":[]}"#.into(), None)).await;
+
+        let api = GizletApi::with_test_fallback(
+            &format!("http://{addr}"),
+            Some(&fallback_url),
+            Duration::from_secs(600),
+        )
+        .unwrap();
+        let err = api
+            .put_endpoint("secret-tok", "gw_1234567890ab", "ep1", &[], false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ApiError::Remote { status: 401, .. }),
+            "expected Remote 401, got {err:?}"
+        );
+        assert_eq!(err.error_code(), "unauthorized");
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(f_hits.load(Ordering::SeqCst), 0);
+
+        task.abort();
         f_task.abort();
     }
 }
