@@ -67,6 +67,10 @@ enum Command {
         #[arg(long, env = "GIZLET_API_BASE")]
         api_base: Option<String>,
 
+        /// Optional canonical fallback HTTPS origin when `api_base` is an official mirror.
+        #[arg(long, env = "GIZLET_FALLBACK_API_BASE")]
+        fallback_api_base: Option<String>,
+
         /// Optional initial Gizlet bearer token for client mode (normally sent over IPC; never
         /// written to disk).
         #[arg(long, env = "GIZLET_TOKEN")]
@@ -102,6 +106,10 @@ enum Command {
 
         #[arg(long, env = "GIZLET_API_BASE", default_value = "https://gizlet.io")]
         api_base: String,
+
+        /// Optional canonical fallback HTTPS origin when `api_base` is an official mirror.
+        #[arg(long, env = "GIZLET_FALLBACK_API_BASE")]
+        fallback_api_base: Option<String>,
 
         #[arg(long, env = "GIZLET_TOKEN", hide_env_values = true)]
         token: String,
@@ -143,6 +151,10 @@ enum Command {
 
         #[arg(long, env = "GIZLET_API_BASE", default_value = "https://gizlet.io")]
         api_base: String,
+
+        /// Optional canonical fallback HTTPS origin when `api_base` is an official mirror.
+        #[arg(long, env = "GIZLET_FALLBACK_API_BASE")]
+        fallback_api_base: Option<String>,
 
         #[arg(long, env = "GIZLET_TOKEN", hide_env_values = true)]
         token: String,
@@ -194,6 +206,7 @@ async fn main() {
             allow_sid,
             wintun_path,
             api_base,
+            fallback_api_base,
             token,
             dashboard_port: _,
             no_dashboard: _,
@@ -205,6 +218,7 @@ async fn main() {
                 (Some(base), Some(tok)) => Some(AuthCredentials {
                     token: tok,
                     api_base: base,
+                    fallback_api_base,
                     user_id: None,
                     handle: None,
                 }),
@@ -234,6 +248,7 @@ async fn main() {
             gateway_id,
             net,
             api_base,
+            fallback_api_base,
             token,
             hostname,
             udp_port,
@@ -253,6 +268,7 @@ async fn main() {
                 gateway_id,
                 net,
                 api_base,
+                fallback_api_base,
                 token,
                 hostname,
                 udp_port: udp_port.unwrap_or(net.default_udp_port()),
@@ -268,6 +284,7 @@ async fn main() {
         Command::Connect {
             gateway_id,
             api_base,
+            fallback_api_base,
             token,
             hostname,
             lan_key,
@@ -278,12 +295,20 @@ async fn main() {
                 Some(AuthCredentials {
                     token: token.clone(),
                     api_base: api_base.clone(),
+                    fallback_api_base: fallback_api_base.clone(),
                     user_id: None,
                     handle: None,
                 }),
             );
             if let Err(e) = state
-                .start_client_mode(gateway_id, Some(api_base), Some(token), hostname, lan_key)
+                .start_client_mode(
+                    gateway_id,
+                    Some(api_base),
+                    fallback_api_base,
+                    Some(token),
+                    hostname,
+                    lan_key,
+                )
                 .await
             {
                 error!("failed to connect to Gateway: {e}");

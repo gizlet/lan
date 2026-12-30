@@ -48,7 +48,7 @@ const DIAL_PUNCH_INTERVAL: Duration = Duration::from_millis(1500);
 pub enum ClientError {
     #[error("iroh error: {0}")]
     Iroh(String),
-    #[error("api error: {0}")]
+    #[error("{0}")]
     Api(#[from] crate::api::ApiError),
     #[error("tun error: {0}")]
     Tun(#[from] std::io::Error),
@@ -56,6 +56,17 @@ pub enum ClientError {
     NotConnected,
     #[error("ping timed out")]
     PingTimeout,
+}
+
+impl ClientError {
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::Api(err) => err.error_code(),
+            Self::Tun(_) => "tun_failed",
+            Self::Iroh(_) => "direct_dial_failed",
+            Self::NotConnected | Self::PingTimeout => "disconnected",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +107,8 @@ pub struct ClientSnapshot {
     pub rtt_ms: Option<u32>,
     pub tx_bps: u64,
     pub rx_bps: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
     pub last_error: Option<String>,
     pub peers: Vec<PeerInfo>,
     #[serde(default)]
@@ -231,6 +244,7 @@ async fn run_client_loop(
         Err(reason) => {
             let mut snap = snapshot_tx.borrow().clone();
             snap.state = "disconnected".into();
+            snap.error_code = Some("direct_dial_failed".into());
             snap.last_error = Some(reason);
             let _ = snapshot_tx.send(snap);
             return;
@@ -364,6 +378,7 @@ async fn run_client_loop(
                     "reconnecting"
                 }
                 .into();
+                snap.error_code = Some(err.error_code().into());
                 snap.last_error = Some(err.to_string());
                 let _ = snapshot_tx.send(snap);
                 if fatal {
@@ -408,15 +423,16 @@ async fn run_client_loop(
                 kicked = true;
                 break;
             }
-            SessionEnd::Disconnected(reason) => {
+            SessionEnd::Disconnected { code, reason } => {
                 if *shutdown_rx.borrow() || cfg.direct_override.is_some() {
                     break;
                 }
                 let delay = RECONNECT_BACKOFF_SECS[attempt.min(RECONNECT_BACKOFF_SECS.len() - 1)];
                 attempt = attempt.saturating_add(1);
-                warn!(gateway_id = %cfg.gateway_id, delay, "disconnected ({reason}), reconnecting");
+                warn!(gateway_id = %cfg.gateway_id, delay, code, "disconnected ({reason}), reconnecting");
                 let mut snap = snapshot_tx.borrow().clone();
                 snap.state = "reconnecting".into();
+                snap.error_code = Some(code.into());
                 snap.last_error = Some(reason);
                 snap.tx_bps = 0;
                 snap.rx_bps = 0;
@@ -439,15 +455,16 @@ async fn run_client_loop(
                     }
                 }
             }
-            SessionEnd::ConnectedThenLost(reason) => {
+            SessionEnd::ConnectedThenLost { code, reason } => {
                 attempt = 0;
                 if *shutdown_rx.borrow() || cfg.direct_override.is_some() {
                     break;
                 }
                 let delay = RECONNECT_BACKOFF_SECS[0];
-                warn!(gateway_id = %cfg.gateway_id, delay, "tunnel lost ({reason}), reconnecting");
+                warn!(gateway_id = %cfg.gateway_id, delay, code, "tunnel lost ({reason}), reconnecting");
                 let mut snap = snapshot_tx.borrow().clone();
                 snap.state = "reconnecting".into();
+                snap.error_code = Some(code.into());
                 snap.last_error = Some(reason);
                 snap.tx_bps = 0;
                 snap.rx_bps = 0;
@@ -492,6 +509,10 @@ async fn run_client_loop(
 
     let mut snap = snapshot_tx.borrow().clone();
     snap.state = if kicked { "kicked" } else { "disconnected" }.into();
+    if kicked {
+        snap.error_code = Some("kicked".into());
+        snap.last_error = Some("kicked".into());
+    }
     snap.ipv4.clear();
     snap.peers.clear();
     snap.tx_bps = 0;
@@ -502,8 +523,8 @@ async fn run_client_loop(
 enum SessionEnd {
     Stopped,
     Kicked,
-    Disconnected(String),
-    ConnectedThenLost(String),
+    Disconnected { code: &'static str, reason: String },
+    ConnectedThenLost { code: &'static str, reason: String },
 }
 
 async fn resolve_target(
@@ -610,6 +631,7 @@ async fn run_single_session(
     } else {
         MAX_DIAL_ATTEMPTS
     };
+    let mut last_dial_code = "direct_dial_timeout";
     let mut last_dial_err = String::from("direct dial timed out");
     let mut connected = None;
     for attempt_idx in 0..max_attempts {
@@ -628,6 +650,7 @@ async fn run_single_session(
                 break;
             }
             Ok(Err(e)) => {
+                last_dial_code = "direct_dial_failed";
                 last_dial_err = format!("direct dial failed: {e}");
                 if attempt_idx + 1 < max_attempts {
                     debug!(
@@ -637,6 +660,7 @@ async fn run_single_session(
                 }
             }
             Err(_) => {
+                last_dial_code = "direct_dial_timeout";
                 last_dial_err = "direct dial timed out".into();
                 if attempt_idx + 1 < max_attempts {
                     debug!(
@@ -652,14 +676,20 @@ async fn run_single_session(
     }
 
     let Some(conn) = connected else {
-        return SessionEnd::Disconnected(last_dial_err);
+        return SessionEnd::Disconnected {
+            code: last_dial_code,
+            reason: last_dial_err,
+        };
     };
 
     let (mut send, mut recv) = match conn.open_bi().await {
         Ok(pair) => pair,
         Err(e) => {
             conn.close(1u32.into(), b"open_bi_failed");
-            return SessionEnd::Disconnected(format!("control stream failed: {e}"));
+            return SessionEnd::Disconnected {
+                code: "direct_dial_failed",
+                reason: format!("control stream failed: {e}"),
+            };
         }
     };
 
@@ -670,7 +700,10 @@ async fn run_single_session(
     };
     if let Err(e) = write_frame(&mut send, &hello).await {
         conn.close(2u32.into(), b"hello_failed");
-        return SessionEnd::Disconnected(format!("hello write failed: {e}"));
+        return SessionEnd::Disconnected {
+            code: "direct_dial_failed",
+            reason: format!("hello write failed: {e}"),
+        };
     }
 
     let (local_ip, net, gw_ip, mtu, shared) = match tokio::time::timeout(
@@ -687,7 +720,10 @@ async fn run_single_session(
         })) => {
             let Some((ip, net)) = parse_assignment(&ipv4, &gw_ipv4) else {
                 conn.close(3u32.into(), b"bad_assignment");
-                return SessionEnd::Disconnected("invalid assigned ipv4".into());
+                return SessionEnd::Disconnected {
+                    code: "direct_dial_failed",
+                    reason: "invalid assigned ipv4".into(),
+                };
             };
             (ip, net, gw_ipv4, mtu, shared)
         }
@@ -696,11 +732,17 @@ async fn run_single_session(
             if reason == "kicked" {
                 return SessionEnd::Kicked;
             }
-            return SessionEnd::Disconnected(format!("rejected: {reason}"));
+            return SessionEnd::Disconnected {
+                code: "direct_dial_failed",
+                reason: format!("rejected: {reason}"),
+            };
         }
         _ => {
             conn.close(5u32.into(), b"handshake_timeout");
-            return SessionEnd::Disconnected("handshake rejected or timed out".into());
+            return SessionEnd::Disconnected {
+                code: "direct_dial_timeout",
+                reason: "handshake rejected or timed out".into(),
+            };
         }
     };
 
@@ -715,7 +757,10 @@ async fn run_single_session(
             Ok(t) => Arc::new(t),
             Err(e) => {
                 conn.close(3u32.into(), b"tun_failed");
-                return SessionEnd::Disconnected(format!("failed to open TUN: {e}"));
+                return SessionEnd::Disconnected {
+                    code: "tun_failed",
+                    reason: format!("failed to open TUN: {e}"),
+                };
             }
         },
     };
@@ -742,6 +787,7 @@ async fn run_single_session(
         rtt_ms,
         tx_bps: 0,
         rx_bps: 0,
+        error_code: None,
         last_error: None,
         peers: Vec::new(),
         public_addrs,
@@ -780,7 +826,10 @@ async fn run_single_session(
                     let end = if reason == "kicked" {
                         SessionEnd::Kicked
                     } else {
-                        SessionEnd::ConnectedThenLost(reason)
+                        SessionEnd::ConnectedThenLost {
+                            code: "direct_dial_failed",
+                            reason,
+                        }
                     };
                     let _ = err_ctrl.try_send(end);
                     break;
@@ -851,7 +900,10 @@ async fn run_single_session(
                         }
                         Ok(_) => {}
                         Err(e) => {
-                            let _ = err_tx.try_send(SessionEnd::ConnectedThenLost(format!("tun recv: {e}")));
+                            let _ = err_tx.try_send(SessionEnd::ConnectedThenLost {
+                                code: "tun_failed",
+                                reason: format!("tun recv: {e}"),
+                            });
                             break;
                         }
                     }
@@ -983,7 +1035,10 @@ fn classify_conn_end(conn: &Connection, fallback: String) -> SessionEnd {
     {
         return SessionEnd::Kicked;
     }
-    SessionEnd::ConnectedThenLost(fallback)
+    SessionEnd::ConnectedThenLost {
+        code: "direct_dial_failed",
+        reason: fallback,
+    }
 }
 
 fn describe_client_path(conn: &Connection) -> (String, Option<u32>) {
@@ -1027,5 +1082,48 @@ mod tests {
         assert_eq!(parse_assignment("10.199.2.255/24", "10.199.2.1"), None);
         assert_eq!(parse_assignment("10.199.2.1/24", "10.199.2.1"), None);
         assert_eq!(parse_assignment("garbage", "10.199.2.1"), None);
+    }
+
+    #[test]
+    fn client_error_codes_distinguish_control_plane_offline_and_direct_dial() {
+        use crate::api::{ApiError, TransportKind};
+        assert_eq!(
+            ClientError::Api(ApiError::Transport {
+                kind: TransportKind::DnsLoopback,
+                detail: "gizlet.cc -> 127.0.0.1".into(),
+            })
+            .error_code(),
+            "control_plane_dns_loopback"
+        );
+        assert_eq!(
+            ClientError::Api(ApiError::Transport {
+                kind: TransportKind::Tls,
+                detail: "UnknownIssuer".into(),
+            })
+            .error_code(),
+            "control_plane_tls"
+        );
+        assert_eq!(
+            ClientError::Api(ApiError::Remote {
+                status: 409,
+                code: "gateway_offline".into(),
+                message: "offline".into(),
+            })
+            .error_code(),
+            "gateway_offline"
+        );
+        assert_eq!(
+            ClientError::Api(ApiError::Remote {
+                status: 401,
+                code: "unauthorized".into(),
+                message: "expired".into(),
+            })
+            .error_code(),
+            "unauthorized"
+        );
+        assert_eq!(
+            ClientError::Iroh("timeout".into()).error_code(),
+            "direct_dial_failed"
+        );
     }
 }

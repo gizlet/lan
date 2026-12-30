@@ -26,10 +26,11 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 const RELEASE_WAIT: Duration = Duration::from_secs(8);
 /// Environment a supervised host must not inherit from the daemon: it would give every host the
 /// same ports or override the arguments `serve` passes.
-const HOST_ENV: [&str; 8] = [
+const HOST_ENV: [&str; 9] = [
     "GIZLET_GATEWAY_ID",
     "GIZLET_LAN_NET",
     "GIZLET_API_BASE",
+    "GIZLET_FALLBACK_API_BASE",
     "GIZLET_LAN_HOSTNAME",
     "GIZLET_LAN_UDP_PORT",
     "GIZLET_LAN_PUBLIC_ADDRS",
@@ -77,6 +78,7 @@ pub struct HostStart {
     pub net: u8,
     pub token: String,
     pub api_base: String,
+    pub fallback_api_base: Option<String>,
     pub hostname: Option<String>,
     pub takeover: bool,
 }
@@ -226,6 +228,9 @@ impl Supervisor {
             .arg(format!("--gateway-id={}", req.gateway_id))
             .arg(format!("--net={}", net.n()))
             .arg(format!("--api-base={}", req.api_base));
+        if let Some(fb) = &req.fallback_api_base {
+            cmd.arg(format!("--fallback-api-base={fb}"));
+        }
         if let Some(h) = &req.hostname {
             cmd.arg(format!("--hostname={h}"));
         }
@@ -526,6 +531,18 @@ fn validate(mut req: HostStart) -> Result<HostStart, StartError> {
         return Err(StartError::new("bad_request", "invalid api_base"));
     }
     req.api_base = base;
+    if let Some(raw_fb) = req.fallback_api_base.take() {
+        let fb = raw_fb.trim().trim_end_matches('/').to_string();
+        if !fb.is_empty() {
+            let fb_ok = fb.len() <= 256
+                && fb.starts_with("https://")
+                && fb.bytes().all(|b| b.is_ascii_graphic());
+            if !fb_ok {
+                return Err(StartError::new("bad_request", "invalid fallback_api_base"));
+            }
+            req.fallback_api_base = Some(fb);
+        }
+    }
     let token_ok = !req.token.is_empty()
         && req.token.len() <= 8192
         && req.token.bytes().all(|b| b.is_ascii_graphic());
@@ -549,6 +566,7 @@ pub(crate) mod tests {
             net,
             token: "tok-123".into(),
             api_base: "https://gizlet.io/".into(),
+            fallback_api_base: None,
             hostname: Some("Desk".into()),
             takeover: false,
         }
@@ -558,6 +576,20 @@ pub(crate) mod tests {
     fn validation_rejects_flags_and_control_characters() {
         let ok = validate(request("gw_abcdefghijkl", 1)).unwrap();
         assert_eq!(ok.api_base, "https://gizlet.io");
+        let mut with_fb = request("gw_abcdefghijkl", 1);
+        with_fb.api_base = "https://gizlet.cc/".into();
+        with_fb.fallback_api_base = Some("https://gizlet.io/".into());
+        let ok_fb = validate(with_fb).unwrap();
+        assert_eq!(
+            ok_fb.fallback_api_base.as_deref(),
+            Some("https://gizlet.io")
+        );
+        let mut bad_fb = request("gw_abcdefghijkl", 1);
+        bad_fb.fallback_api_base = Some("http://gizlet.io".into());
+        assert!(validate(bad_fb).is_err());
+        let mut flag_fb = request("gw_abcdefghijkl", 1);
+        flag_fb.fallback_api_base = Some("--takeover".into());
+        assert!(validate(flag_fb).is_err());
         assert!(validate(request("--takeover", 1)).is_err());
         assert!(validate(request("gw_", 1)).is_err());
         assert!(validate(request("gw_a b", 1)).is_err());

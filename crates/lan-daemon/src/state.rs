@@ -19,6 +19,7 @@ use crate::hosts::{HostEntry, HostStart, StartError, Supervisor};
 pub struct AuthCredentials {
     pub token: String,
     pub api_base: String,
+    pub fallback_api_base: Option<String>,
     pub user_id: Option<String>,
     pub handle: Option<String>,
 }
@@ -54,6 +55,8 @@ pub struct DaemonStatus {
     pub rtt_ms: Option<u32>,
     pub tx_bps: u64,
     pub rx_bps: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     pub peers: Vec<PeerInfo>,
@@ -175,6 +178,7 @@ impl DaemonState {
         self: &Arc<Self>,
         gateway_id: String,
         api_base_override: Option<String>,
+        fallback_api_base_override: Option<String>,
         token_override: Option<String>,
         hostname: Option<String>,
         lan_key: Option<String>,
@@ -190,19 +194,26 @@ impl DaemonState {
             let c = AuthCredentials {
                 token: tok,
                 api_base: base,
+                fallback_api_base: fallback_api_base_override,
                 user_id,
                 handle,
             };
             *self.auth.write().await = Some(c.clone());
             c
         } else {
-            self.auth
+            let mut c = self
+                .auth
                 .read()
                 .await
                 .clone()
-                .ok_or_else(|| "not signed in".to_string())?
+                .ok_or_else(|| "not signed in".to_string())?;
+            if let Some(fb) = fallback_api_base_override {
+                c.fallback_api_base = Some(fb);
+            }
+            c
         };
-        let api = GizletApi::new(&creds.api_base).map_err(|e| e.to_string())?;
+        let api = GizletApi::with_fallback(&creds.api_base, creds.fallback_api_base.as_deref())
+            .map_err(|e| e.to_string())?;
 
         let _role = self.role.lock().await;
         if self.hosts.any_live() {
@@ -290,6 +301,7 @@ fn make_idle_status(auth: Option<&AuthCredentials>) -> DaemonStatus {
         rtt_ms: None,
         tx_bps: 0,
         rx_bps: 0,
+        error_code: None,
         last_error: None,
         peers: Vec::new(),
         public_addrs: Vec::new(),
@@ -321,6 +333,7 @@ fn client_to_daemon_status(auth: Option<&AuthCredentials>, snap: &ClientSnapshot
         rtt_ms: snap.rtt_ms,
         tx_bps: snap.tx_bps,
         rx_bps: snap.rx_bps,
+        error_code: snap.error_code.clone(),
         last_error: snap.last_error.clone(),
         peers: snap.peers.clone(),
         public_addrs: snap.public_addrs.clone(),
@@ -372,6 +385,7 @@ mod tests {
             .start_client_mode(
                 "gw_lan_bbbbbbbb".into(),
                 Some("https://gizlet.io".into()),
+                None,
                 Some("tok".into()),
                 None,
                 None,

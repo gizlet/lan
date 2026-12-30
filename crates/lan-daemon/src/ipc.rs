@@ -33,6 +33,8 @@ pub enum IpcRequest {
         token: String,
         api_base: String,
         #[serde(default)]
+        fallback_api_base: Option<String>,
+        #[serde(default)]
         user_id: Option<String>,
         #[serde(default)]
         handle: Option<String>,
@@ -42,6 +44,8 @@ pub enum IpcRequest {
         gateway_id: String,
         #[serde(default)]
         api_base: Option<String>,
+        #[serde(default)]
+        fallback_api_base: Option<String>,
         #[serde(default)]
         token: Option<String>,
         #[serde(default)]
@@ -56,6 +60,8 @@ pub enum IpcRequest {
         net: u8,
         token: String,
         api_base: String,
+        #[serde(default)]
+        fallback_api_base: Option<String>,
         #[serde(default)]
         hostname: Option<String>,
         #[serde(default)]
@@ -230,6 +236,7 @@ async fn dispatch_request(req: IpcRequest, state: &Arc<DaemonState>, conn: u64) 
         IpcRequest::AuthSync {
             token,
             api_base,
+            fallback_api_base,
             user_id,
             handle,
         } => status(
@@ -237,6 +244,7 @@ async fn dispatch_request(req: IpcRequest, state: &Arc<DaemonState>, conn: u64) 
                 .set_auth(AuthCredentials {
                     token,
                     api_base,
+                    fallback_api_base,
                     user_id,
                     handle,
                 })
@@ -246,11 +254,19 @@ async fn dispatch_request(req: IpcRequest, state: &Arc<DaemonState>, conn: u64) 
         IpcRequest::Connect {
             gateway_id,
             api_base,
+            fallback_api_base,
             token,
             hostname,
             lan_key,
         } => match state
-            .start_client_mode(gateway_id, api_base, token, hostname, lan_key)
+            .start_client_mode(
+                gateway_id,
+                api_base,
+                fallback_api_base,
+                token,
+                hostname,
+                lan_key,
+            )
             .await
         {
             Ok(st) => status(st),
@@ -267,6 +283,7 @@ async fn dispatch_request(req: IpcRequest, state: &Arc<DaemonState>, conn: u64) 
             net,
             token,
             api_base,
+            fallback_api_base,
             hostname,
             takeover,
         } => {
@@ -275,6 +292,7 @@ async fn dispatch_request(req: IpcRequest, state: &Arc<DaemonState>, conn: u64) 
                 net,
                 token,
                 api_base,
+                fallback_api_base,
                 hostname: hostname.or_else(|| Some(state.default_hostname.clone())),
                 takeover,
             };
@@ -495,6 +513,14 @@ mod tests {
 
         let v = call(r#"{"op":"host_start","gateway_id":"gw_abcdefghijkl","net":0,"token":"t","api_base":"https://gizlet.io"}"#).await;
         assert_eq!(v["ok"], false);
+
+        let v = call(r#"{"op":"host_start","gateway_id":"gw_abcdefghijkl","net":1,"token":"t","api_base":"https://gizlet.cc","fallback_api_base":"http://gizlet.io"}"#).await;
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["code"], "bad_request");
+
+        let v = call(r#"{"op":"host_start","gateway_id":"gw_abcdefghijkl","net":1,"token":"t","api_base":"https://gizlet.cc","fallback_api_base":"--takeover"}"#).await;
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["code"], "bad_request");
 
         let v = call(r#"{"op":"host_stop","gateway_id":"gw_abcdefghijkl"}"#).await;
         assert_eq!(v["ok"], true);
