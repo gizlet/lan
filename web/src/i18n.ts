@@ -21,6 +21,8 @@ export interface Strings {
   reachV4: string;
   reachLan: string;
   lanOnlyHint: (port: number) => string;
+  familyMismatchHostV4Hint: (port: number) => string;
+  familyMismatchHostV6Hint: (port: number) => string;
   online: string;
   sent: string;
   received: string;
@@ -44,6 +46,7 @@ export interface Strings {
   discoveredSeen: string;
   stateConnected: string;
   statePunching: string;
+  stateFamilyMismatch: string;
   noDiscovered: string;
   localOnly: string;
   offline: string;
@@ -67,6 +70,10 @@ const zhCN: Strings = {
   reachLan: "仅家里网络",
   lanOnlyHint: (port) =>
     `尚未探测到公网 UDP 端点（STUN / IPv6 / UPnP）。请检查外网 UDP 连通性，或在路由器开启 UPnP / IPv6，或将 UDP ${port} 转发到这台电脑。`,
+  familyMismatchHostV4Hint: (port) =>
+    `检测到待连接设备与主机公网协议族不匹配（主机仅公网 IPv4，对端仅公网 IPv6），无法跨协议族直接打洞。建议在主机路由器开启原生 IPv6，或在确认主机具备公网 IPv4 后将 UDP ${port} 端口转发到这台电脑。`,
+  familyMismatchHostV6Hint: (port) =>
+    `检测到待连接设备与主机公网协议族不匹配（主机仅公网 IPv6，对端仅公网 IPv4），无法跨协议族直接打洞。建议在对端网络开启 IPv6，或为主机提供公网 IPv4 并将 UDP ${port} 端口转发到这台电脑。`,
   online: "在线设备",
   sent: "发出",
   received: "收到",
@@ -90,6 +97,7 @@ const zhCN: Strings = {
   discoveredSeen: "最近上报",
   stateConnected: "已直连",
   statePunching: "正在打洞",
+  stateFamilyMismatch: "协议族不匹配",
   noDiscovered: "暂无成员上报公网端点。掌机开启虚拟局域网后会自动通过 STUN 上报，网关将定时向这些地址发送打洞包。",
   localOnly: "只能在这台电脑上打开",
   offline: "连不上这个局域网的 gizlet-lan，它可能已经停止托管。",
@@ -117,6 +125,10 @@ const zhTW: Strings = {
   reachLan: "僅家中網路",
   lanOnlyHint: (port) =>
     `尚未偵測到公網 UDP 端點（STUN / IPv6 / UPnP）。請檢查外網 UDP 連線，或在路由器開啟 UPnP / IPv6，或將 UDP ${port} 轉送到這台電腦。`,
+  familyMismatchHostV4Hint: (port) =>
+    `偵測到待連線裝置與主機公網協定族不匹配（主機僅公網 IPv4，對端僅公網 IPv6），無法跨協定族直接打洞。建議在主機路由器開啟原生 IPv6，或在確認主機具備公網 IPv4 後將 UDP ${port} 連接埠轉送到這台電腦。`,
+  familyMismatchHostV6Hint: (port) =>
+    `偵測到待連線裝置與主機公網協定族不匹配（主機僅公網 IPv6，對端僅公網 IPv4），無法跨協定族直接打洞。建議在對端網路開啟 IPv6，或為主機提供公網 IPv4 並將 UDP ${port} 連接埠轉送到這台電腦。`,
   online: "線上裝置",
   sent: "送出",
   received: "接收",
@@ -140,6 +152,7 @@ const zhTW: Strings = {
   discoveredSeen: "最近上報",
   stateConnected: "已直連",
   statePunching: "打洞中",
+  stateFamilyMismatch: "協定族不匹配",
   noDiscovered: "尚無成員上報公網端點。掌機開啟虛擬區域網路後會自動透過 STUN 上報，閘道會定時向這些位址送出打洞封包。",
   localOnly: "只能在這台電腦上開啟",
   offline: "連不上這個區域網路的 gizlet-lan，可能已經停止託管。",
@@ -167,6 +180,10 @@ const en: Strings = {
   reachLan: "Home network only",
   lanOnlyHint: (port) =>
     `No public UDP endpoint detected via STUN, IPv6, or UPnP. Check outbound UDP access, turn on UPnP or IPv6 on your router, or forward UDP ${port} to this computer.`,
+  familyMismatchHostV4Hint: (port) =>
+    `Public IP family mismatch detected (this host has IPv4 only, while an unconnected peer has IPv6 only). Direct zero-relay hole-punching requires a shared IP family. Enable native IPv6 on the host router, or forward UDP ${port} to this computer if you have a public IPv4 address.`,
+  familyMismatchHostV6Hint: (port) =>
+    `Public IP family mismatch detected (this host has IPv6 only, while an unconnected peer has IPv4 only). Direct zero-relay hole-punching requires a shared IP family. Enable IPv6 on the peer's network, or provide a public IPv4 address on this host and forward UDP ${port}.`,
   online: "Devices online",
   sent: "Sent",
   received: "Received",
@@ -190,6 +207,7 @@ const en: Strings = {
   discoveredSeen: "Last seen",
   stateConnected: "Connected",
   statePunching: "Punching",
+  stateFamilyMismatch: "IP family mismatch",
   noDiscovered: "No member endpoints reported yet. Handhelds report their STUN endpoint when joining, and this gateway punches unconnected addresses.",
   localOnly: "Opens only on this computer",
   offline: "Can't reach this LAN's gizlet-lan. It may have stopped hosting.",
@@ -217,6 +235,10 @@ const ja: Strings = {
   reachLan: "家庭内ネットワークのみ",
   lanOnlyHint: (port) =>
     `STUN・IPv6・UPnP によるグローバル UDP エンドポイントを検出できませんでした。外部 UDP 通信を確認するか、ルーターで UPnP / IPv6 を有効にし、または UDP ${port} を転送してください。`,
+  familyMismatchHostV4Hint: (port) =>
+    `接続待ち端末とホストの公開 IP ファミリーが一致しません（ホストは IPv4 のみ、相手端末は IPv6 のみ）。リレーなしの直接ホールパンチには共通の IP ファミリーが必要です。ホスト側ルーターでネイティブ IPv6 を有効にするか、グローバル IPv4 がある場合は UDP ${port} をこのコンピュータへ転送してください。`,
+  familyMismatchHostV6Hint: (port) =>
+    `接続待ち端末とホストの公開 IP ファミリーが一致しません（ホストは IPv6 のみ、相手端末は IPv4 のみ）。リレーなしの直接ホールパンチには共通の IP ファミリーが必要です。相手端末側で IPv6 を有効にするか、ホスト側でグローバル IPv4 と UDP ${port} の転送を設定してください。`,
   online: "オンラインの端末",
   sent: "送信",
   received: "受信",
@@ -240,6 +262,7 @@ const ja: Strings = {
   discoveredSeen: "最終報告",
   stateConnected: "接続済み",
   statePunching: "ホールパンチ中",
+  stateFamilyMismatch: "IP ファミリー不一致",
   noDiscovered: "報告されたメンバーエンドポイントはまだありません。ハンドヘルドが仮想 LAN に接続すると STUN 経由で自動報告され、ゲートウェイが定期的にパンチパケットを送信します。",
   localOnly: "このコンピュータでのみ開けます",
   offline: "この LAN の gizlet-lan に接続できません。ホストが停止した可能性があります。",

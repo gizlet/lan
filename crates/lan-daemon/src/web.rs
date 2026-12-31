@@ -27,7 +27,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
-use lan_core::discovery::DirectReachability;
+use lan_core::discovery::{AddressFamilyMismatch, DirectReachability, PublicAddressFamilies};
 use lan_core::host::{HostHandle, HostSnapshot};
 use lan_core::protocol::{LanNet, PeerInfo};
 use serde::Serialize;
@@ -37,7 +37,8 @@ use tracing::info;
 
 const STATUS_HTML: &str = include_str!("../../../web/dist/index.html");
 
-/// One member peer endpoint read from gizlet.io, annotated with whether it is currently connected.
+/// One member peer endpoint read from gizlet.io, annotated with whether it is currently connected
+/// and any structured direct hole-punching diagnostic.
 #[derive(Debug, Clone, Serialize)]
 pub struct DiscoveredPeerStatus {
     pub user_id: String,
@@ -49,6 +50,9 @@ pub struct DiscoveredPeerStatus {
     pub direct_addrs: Vec<String>,
     pub seen_at: String,
     pub connected: bool,
+    pub public_families: PublicAddressFamilies,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic_code: Option<&'static str>,
 }
 
 /// What `/api/status` and `/ws` report.
@@ -106,25 +110,7 @@ impl StatusPage {
 
     fn status(&self, snap: &HostSnapshot) -> HostStatus {
         let net = LanNet::new(snap.net);
-        let connected_ids: HashSet<&str> = snap
-            .connected_endpoint_ids
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let discovered_peers = snap
-            .discovered_peers
-            .iter()
-            .map(|p| DiscoveredPeerStatus {
-                user_id: p.user_id.clone(),
-                handle: p.handle.clone(),
-                name: p.name.clone(),
-                client: p.client.clone(),
-                endpoint_id: p.endpoint_id.clone(),
-                direct_addrs: p.direct_addrs.clone(),
-                seen_at: p.seen_at.clone(),
-                connected: connected_ids.contains(p.endpoint_id.as_str()),
-            })
-            .collect();
+        let discovered_peers = build_discovered_peer_statuses(snap);
         HostStatus {
             version: env!("CARGO_PKG_VERSION"),
             state: if snap.running { "running" } else { "ended" },
@@ -154,6 +140,42 @@ impl StatusPage {
     fn current(&self) -> HostStatus {
         self.status(&self.snapshots.borrow())
     }
+}
+
+fn build_discovered_peer_statuses(snap: &HostSnapshot) -> Vec<DiscoveredPeerStatus> {
+    let connected_ids: HashSet<&str> = snap
+        .connected_endpoint_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let host_families = snap.reachability.public_families();
+    snap.discovered_peers
+        .iter()
+        .map(|p| {
+            let connected = connected_ids.contains(p.endpoint_id.as_str());
+            let public_families =
+                PublicAddressFamilies::from_addr_strs(p.direct_addrs.iter().map(String::as_str));
+            let diagnostic_code = (!connected)
+                .then(|| {
+                    host_families
+                        .diagnose_mismatch(public_families)
+                        .map(AddressFamilyMismatch::code)
+                })
+                .flatten();
+            DiscoveredPeerStatus {
+                user_id: p.user_id.clone(),
+                handle: p.handle.clone(),
+                name: p.name.clone(),
+                client: p.client.clone(),
+                endpoint_id: p.endpoint_id.clone(),
+                direct_addrs: p.direct_addrs.clone(),
+                seen_at: p.seen_at.clone(),
+                connected,
+                public_families,
+                diagnostic_code,
+            }
+        })
+        .collect()
 }
 
 /// Bind the status page to `127.0.0.1:port`.
@@ -403,5 +425,107 @@ mod tests {
 
         server.abort();
         host.stop().await;
+    }
+
+    #[tokio::test]
+    async fn status_api_reports_address_family_mismatch_for_unconnected_disjoint_peers() {
+        use lan_core::api::GatewayPeerEndpoint;
+        use lan_core::discovery::ERR_ADDRESS_FAMILY_MISMATCH;
+
+        let reachability = DirectReachability::from_addrs(
+            &[
+                "203.0.113.10:51821".parse().unwrap(),
+                "192.168.1.18:51821".parse().unwrap(),
+            ],
+            &[],
+        );
+        let snap = HostSnapshot {
+            running: true,
+            net: 1,
+            gateway_id: "gw_diag".into(),
+            gateway_name: "Diag LAN".into(),
+            endpoint_id: "ep_host".into(),
+            ipv4: "10.199.1.1/24".into(),
+            mtu: 1150,
+            max_devices: 32,
+            rev: 1,
+            reachability,
+            discovered_peers: vec![
+                GatewayPeerEndpoint {
+                    user_id: "u_mismatch".into(),
+                    handle: Some("rg353v".into()),
+                    name: "R36S V30".into(),
+                    client: "gizlet-os".into(),
+                    endpoint_id: "ep_v6_unconnected".into(),
+                    direct_addrs: vec!["[2409:8900::42]:52322".into(), "172.20.10.2:52322".into()],
+                    seen_at: "2026-12-31T05:51:19Z".into(),
+                },
+                GatewayPeerEndpoint {
+                    user_id: "u_connected".into(),
+                    handle: Some("same_lan".into()),
+                    name: "Same LAN".into(),
+                    client: "gizlet-os".into(),
+                    endpoint_id: "ep_v6_connected".into(),
+                    direct_addrs: vec!["[2409:8900::99]:52322".into(), "192.168.1.40:52322".into()],
+                    seen_at: "2026-12-31T05:51:20Z".into(),
+                },
+                GatewayPeerEndpoint {
+                    user_id: "u_compat".into(),
+                    handle: Some("v4peer".into()),
+                    name: "IPv4 Peer".into(),
+                    client: "gizlet-os".into(),
+                    endpoint_id: "ep_v4_unconnected".into(),
+                    direct_addrs: vec!["198.51.100.77:54321".into()],
+                    seen_at: "2026-12-31T05:51:21Z".into(),
+                },
+            ],
+            connected_endpoint_ids: vec!["ep_v6_connected".into()],
+            ..Default::default()
+        };
+
+        let (_tx, rx) = watch::channel(snap);
+        let listener = bind(0).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let page = StatusPage {
+            snapshots: rx,
+            hostname: "Desk".into(),
+            udp_port: 51821,
+            status_port: port,
+        };
+        let server = tokio::spawn(serve(listener, page));
+
+        let resp = raw_http(
+            port,
+            &format!(
+                "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "got: {resp}");
+        let body = resp.split("\r\n\r\n").nth(1).unwrap_or_default();
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        let peers = json["discovered_peers"].as_array().unwrap();
+        assert_eq!(peers.len(), 3);
+
+        // 1. Unconnected IPv6-only peer on IPv4-only host reports address_family_mismatch.
+        assert_eq!(peers[0]["endpoint_id"], "ep_v6_unconnected");
+        assert_eq!(peers[0]["connected"], false);
+        assert_eq!(peers[0]["diagnostic_code"], ERR_ADDRESS_FAMILY_MISMATCH);
+        assert_eq!(peers[0]["public_families"]["ipv4"], false);
+        assert_eq!(peers[0]["public_families"]["ipv6"], true);
+
+        // 2. Connected peer never reports a mismatch diagnostic.
+        assert_eq!(peers[1]["endpoint_id"], "ep_v6_connected");
+        assert_eq!(peers[1]["connected"], true);
+        assert!(peers[1].get("diagnostic_code").is_none());
+
+        // 3. Compatible IPv4 peer keeps punching without diagnostic_code.
+        assert_eq!(peers[2]["endpoint_id"], "ep_v4_unconnected");
+        assert_eq!(peers[2]["connected"], false);
+        assert!(peers[2].get("diagnostic_code").is_none());
+        assert_eq!(peers[2]["public_families"]["ipv4"], true);
+        assert_eq!(peers[2]["public_families"]["ipv6"], false);
+
+        server.abort();
     }
 }

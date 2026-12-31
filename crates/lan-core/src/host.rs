@@ -542,6 +542,7 @@ pub async fn start_host(
         let st = shared.clone();
         let mut stop = shutdown_rx.clone();
         tasks.push(tokio::spawn(async move {
+            log_discovered_peer_diagnostics(&st).await;
             punch_unconnected_peers(&st).await;
             let mut poll_tick = tokio::time::interval(PEER_POLL_INTERVAL);
             poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -558,6 +559,7 @@ pub async fn start_host(
                         }
                         if poll_discovered_peers(&st).await {
                             publish_snapshot(&st, true).await;
+                            log_discovered_peer_diagnostics(&st).await;
                             punch_unconnected_peers(&st).await;
                         }
                     }
@@ -666,6 +668,34 @@ async fn poll_discovered_peers(st: &Arc<SharedHost>) -> bool {
     }
 }
 
+async fn log_discovered_peer_diagnostics(st: &SharedHost) {
+    let reach = st.reachability.read().await.clone();
+    let connected_ids: HashSet<String> = st
+        .peers
+        .read()
+        .await
+        .values()
+        .map(|p| p.endpoint_id.clone())
+        .collect();
+    let discovered = st.discovered_peers.read().await.clone();
+    for peer in &discovered {
+        if peer.endpoint_id == st.endpoint_id || connected_ids.contains(&peer.endpoint_id) {
+            continue;
+        }
+        if let Some(mismatch) = reach.diagnose_peer_addrs(&peer.direct_addrs) {
+            info!(
+                gateway_id = %st.gateway_id,
+                peer_endpoint_id = %peer.endpoint_id,
+                code = mismatch.code(),
+                host_families = mismatch.local.label(),
+                peer_families = mismatch.remote.label(),
+                "{}",
+                mismatch.detail("host", "peer")
+            );
+        }
+    }
+}
+
 async fn punch_unconnected_peers(st: &Arc<SharedHost>) {
     let connected_ids: HashSet<String> = st
         .peers
@@ -743,6 +773,7 @@ async fn sync_heartbeat(st: &Arc<SharedHost>, direct_addrs: &[String]) {
                 publish_snapshot(st, true).await;
             }
             if peers_changed {
+                log_discovered_peer_diagnostics(st).await;
                 punch_unconnected_peers(st).await;
             }
         }

@@ -19,7 +19,8 @@ use tracing::{debug, info, warn};
 
 use crate::api::GizletApi;
 use crate::discovery::{
-    DirectReachability, DiscoveryReflector, is_global_v6, is_public_v4, is_valid_direct_addr,
+    DirectReachability, DiscoveryReflector, PublicAddressFamilies, is_global_v6, is_public_v4,
+    is_valid_direct_addr,
 };
 use crate::ipv4::{
     is_discovery_multicast, is_lan_broadcast, parse_ipv4, rewrite_dst_ipv4,
@@ -406,10 +407,13 @@ async fn run_client_loop(
         .into();
         let _ = snapshot_tx.send(snap);
 
+        let local_families =
+            PublicAddressFamilies::from_addr_strs(our_addrs.iter().map(String::as_str));
         let outcome = run_single_session(
             &cfg,
             &sock,
             &target,
+            local_families,
             tun_override.take(),
             &mut shutdown_rx,
             &snapshot_tx,
@@ -424,7 +428,14 @@ async fn run_client_loop(
                 break;
             }
             SessionEnd::Disconnected { code, reason } => {
-                if *shutdown_rx.borrow() || cfg.direct_override.is_some() {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                if cfg.direct_override.is_some() {
+                    let mut snap = snapshot_tx.borrow().clone();
+                    snap.error_code = Some(code.into());
+                    snap.last_error = Some(reason);
+                    let _ = snapshot_tx.send(snap);
                     break;
                 }
                 let delay = RECONNECT_BACKOFF_SECS[attempt.min(RECONNECT_BACKOFF_SECS.len() - 1)];
@@ -594,15 +605,37 @@ async fn resolve_target(
     })
 }
 
+fn classify_dial_failure(
+    local_families: PublicAddressFamilies,
+    target: &EndpointAddr,
+    fallback_code: &'static str,
+    fallback_reason: String,
+) -> (&'static str, String) {
+    let remote_families = PublicAddressFamilies::from_socket_addrs(
+        target.addrs.iter().filter_map(extract_socket_addr),
+    );
+    if let Some(mismatch) = local_families.diagnose_mismatch(remote_families) {
+        return (mismatch.code(), mismatch.detail("local", "gateway"));
+    }
+    (fallback_code, fallback_reason)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_single_session(
     cfg: &ClientConfig,
     sock: &ClientSocket,
     target: &DirectDialTarget,
+    local_families: PublicAddressFamilies,
     tun_override: Option<TunDevice>,
     shutdown_rx: &mut watch::Receiver<bool>,
     snapshot_tx: &watch::Sender<ClientSnapshot>,
     ping_rx: &mut mpsc::Receiver<PingRequest>,
 ) -> SessionEnd {
+    let remote_families = PublicAddressFamilies::from_socket_addrs(
+        target.addr.addrs.iter().filter_map(extract_socket_addr),
+    );
+    let has_family_mismatch = local_families.diagnose_mismatch(remote_families).is_some();
+
     let punch_addrs: Vec<SocketAddr> = target
         .addr
         .addrs
@@ -626,7 +659,10 @@ async fn run_single_session(
         None
     };
 
-    let max_attempts = if cfg.direct_override.is_some() {
+    // Keep one dial attempt even under a public address-family mismatch so same-LAN IPv4
+    // or outbound connections to a port-forwarded host still succeed, while avoiding a
+    // pointless second hole-punching round when cross-family punching cannot work.
+    let max_attempts = if cfg.direct_override.is_some() || has_family_mismatch {
         1
     } else {
         MAX_DIAL_ATTEMPTS
@@ -676,10 +712,9 @@ async fn run_single_session(
     }
 
     let Some(conn) = connected else {
-        return SessionEnd::Disconnected {
-            code: last_dial_code,
-            reason: last_dial_err,
-        };
+        let (code, reason) =
+            classify_dial_failure(local_families, &target.addr, last_dial_code, last_dial_err);
+        return SessionEnd::Disconnected { code, reason };
     };
 
     let (mut send, mut recv) = match conn.open_bi().await {
@@ -1125,5 +1160,170 @@ mod tests {
             ClientError::Iroh("timeout".into()).error_code(),
             "direct_dial_failed"
         );
+    }
+
+    #[test]
+    fn classify_dial_failure_reports_address_family_mismatch_only_when_disjoint() {
+        let ep_id = iroh::SecretKey::from_bytes(&[9u8; 32]).public();
+        let gw_v4_only = EndpointAddr::from_parts(
+            ep_id,
+            [
+                TransportAddr::Custom(encode_custom_addr("203.0.113.10:51821".parse().unwrap())),
+                TransportAddr::Custom(encode_custom_addr("192.168.1.18:51821".parse().unwrap())),
+            ],
+        );
+        let gw_v6_only = EndpointAddr::from_parts(
+            ep_id,
+            [
+                TransportAddr::Custom(encode_custom_addr("[240e:390::1]:51821".parse().unwrap())),
+                TransportAddr::Custom(encode_custom_addr("192.168.1.18:51821".parse().unwrap())),
+            ],
+        );
+        let gw_dual = EndpointAddr::from_parts(
+            ep_id,
+            [
+                TransportAddr::Custom(encode_custom_addr("[240e:390::1]:51821".parse().unwrap())),
+                TransportAddr::Custom(encode_custom_addr("203.0.113.10:51821".parse().unwrap())),
+            ],
+        );
+
+        let local_v6 = PublicAddressFamilies {
+            ipv4: false,
+            ipv6: true,
+        };
+        let local_v4 = PublicAddressFamilies {
+            ipv4: true,
+            ipv6: false,
+        };
+        let local_dual = PublicAddressFamilies {
+            ipv4: true,
+            ipv6: true,
+        };
+        let local_none = PublicAddressFamilies::default();
+
+        // Client IPv6-only vs Gateway IPv4-only -> address_family_mismatch
+        let (code, detail) = classify_dial_failure(
+            local_v6,
+            &gw_v4_only,
+            "direct_dial_timeout",
+            "direct dial timed out".into(),
+        );
+        assert_eq!(code, crate::discovery::ERR_ADDRESS_FAMILY_MISMATCH);
+        assert_eq!(
+            detail,
+            "public address family mismatch (local ipv6 only, gateway ipv4 only)"
+        );
+
+        // Client IPv4-only vs Gateway IPv6-only -> address_family_mismatch
+        let (code, detail) = classify_dial_failure(
+            local_v4,
+            &gw_v6_only,
+            "direct_dial_failed",
+            "direct dial failed".into(),
+        );
+        assert_eq!(code, crate::discovery::ERR_ADDRESS_FAMILY_MISMATCH);
+        assert_eq!(
+            detail,
+            "public address family mismatch (local ipv4 only, gateway ipv6 only)"
+        );
+
+        // Shared family (IPv4 or IPv6 or dual-stack) keeps original timeout/failure code.
+        for (loc, gw) in [
+            (local_v4, &gw_v4_only),
+            (local_v6, &gw_v6_only),
+            (local_v6, &gw_dual),
+            (local_dual, &gw_v4_only),
+            (local_none, &gw_v4_only),
+        ] {
+            let (code, detail) = classify_dial_failure(
+                loc,
+                gw,
+                "direct_dial_timeout",
+                "direct dial timed out".into(),
+            );
+            assert_eq!(code, "direct_dial_timeout");
+            assert_eq!(detail, "direct dial timed out");
+        }
+    }
+
+    #[tokio::test]
+    async fn client_reports_address_family_mismatch_end_to_end() {
+        let host_nics = PublicAddressFamilies::from_socket_addrs(
+            crate::discovery::local_socket_addrs(1, Some(1)),
+        );
+        let (mock_public, gw_addr, expected_detail): (SocketAddr, SocketAddr, &str) =
+            if !host_nics.ipv4 {
+                (
+                    "[240e:390::42]:54321".parse().unwrap(),
+                    "198.51.100.1:51821".parse().unwrap(),
+                    "public address family mismatch (local ipv6 only, gateway ipv4 only)",
+                )
+            } else if !host_nics.ipv6 {
+                (
+                    "203.0.113.10:54321".parse().unwrap(),
+                    "[2001:db8::1]:51821".parse().unwrap(),
+                    "public address family mismatch (local ipv4 only, gateway ipv6 only)",
+                )
+            } else {
+                return;
+            };
+
+        let mock_stun = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let stun_addr = mock_stun.local_addr().unwrap();
+        let stun_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            loop {
+                let Ok((n, from)) = mock_stun.recv_from(&mut buf).await else {
+                    break;
+                };
+                if n >= 20 && crate::stun::is_stun_packet(&buf[..n]) {
+                    let txid: [u8; 12] = buf[8..20].try_into().unwrap();
+                    let resp = crate::stun::build_binding_response(txid, mock_public);
+                    let _ = mock_stun.send_to(&resp, from).await;
+                }
+            }
+        });
+
+        let gw_ep_id = iroh::SecretKey::from_bytes(&[11u8; 32]).public();
+        let (tun, _tx, _rx) = TunDevice::channel_pair("mismatch-e2e");
+        let client = start_client(
+            ClientConfig {
+                gateway_id: "gw_mismatch_e2e".into(),
+                hostname: "r36-hotspot".into(),
+                lan_key: None,
+                wintun_path: None,
+                control_plane: None,
+                stun_servers: Some(vec![stun_addr.to_string()]),
+                direct_override: Some(DirectDialTarget {
+                    addr: EndpointAddr::from_parts(gw_ep_id, [TransportAddr::Ip(gw_addr)]),
+                    ticket: "unused-ticket".into(),
+                    gateway_name: "Home WiFi".into(),
+                }),
+            },
+            Some(tun),
+        )
+        .await
+        .unwrap();
+
+        let mut sub = client.subscribe();
+        tokio::time::timeout(Duration::from_secs(12), async {
+            while sub.borrow().state != "disconnected" {
+                sub.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        let snap = client.snapshot();
+        assert_eq!(
+            snap.error_code.as_deref(),
+            Some(crate::discovery::ERR_ADDRESS_FAMILY_MISMATCH)
+        );
+        assert_eq!(snap.last_error.as_deref(), Some(expected_detail));
+
+        client.stop().await;
+        stun_task.abort();
     }
 }
