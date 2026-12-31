@@ -24,6 +24,11 @@ export interface DirectReachability {
   stun_addrs?: string[];
 }
 
+export interface PublicAddressFamilies {
+  ipv4: boolean;
+  ipv6: boolean;
+}
+
 /** One active member's reported UDP endpoint read from gizlet.io for hole-punching. */
 export interface DiscoveredPeer {
   user_id: string;
@@ -34,6 +39,8 @@ export interface DiscoveredPeer {
   direct_addrs: string[];
   seen_at: string;
   connected: boolean;
+  public_families?: PublicAddressFamilies;
+  diagnostic_code?: "address_family_mismatch" | string;
 }
 
 /** `GET /api/status` and every `/ws` message. */

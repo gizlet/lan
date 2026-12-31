@@ -27,6 +27,7 @@ use tracing::{debug, warn};
 
 use crate::ipv4::{MINECRAFT_LAN_ADDR, MINECRAFT_LAN_PORT, SSDP_ADDR, SSDP_PORT, build_udp_ipv4};
 use crate::protocol::{LanNet, is_virtual_lan_addr};
+use crate::stun::canonicalize_socket_addr;
 
 const MAX_ADVERTISED_ADDRS: usize = 16;
 
@@ -46,6 +47,100 @@ fn is_reflector_port(port: u16) -> bool {
     (REFLECTOR_PORT_BASE..=REFLECTOR_PORT_BASE + 255).contains(&port)
 }
 
+/// Stable diagnostic / error code reported when both sides have public UDP endpoints
+/// but share neither public IPv4 nor global IPv6 (e.g. one side is public IPv4-only
+/// and the other is global IPv6-only).
+pub const ERR_ADDRESS_FAMILY_MISMATCH: &str = "address_family_mismatch";
+
+/// Public IP address families discovered for an endpoint (from STUN, UPnP, static
+/// `--public-addr`, or native global interface addresses).
+///
+/// Private/LAN IPv4 addresses (RFC 1918 / CGNAT) are intentionally excluded because
+/// cross-network hole-punching requires at least one shared public address family.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicAddressFamilies {
+    pub ipv4: bool,
+    pub ipv6: bool,
+}
+
+/// Structured diagnosis when two endpoints cannot cross-network hole-punch because
+/// their discovered public address families are disjoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddressFamilyMismatch {
+    pub local: PublicAddressFamilies,
+    pub remote: PublicAddressFamilies,
+}
+
+impl PublicAddressFamilies {
+    pub fn from_socket_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> Self {
+        let mut out = Self::default();
+        for addr in addrs {
+            let canonical = canonicalize_socket_addr(addr);
+            if !is_valid_direct_addr(canonical) {
+                continue;
+            }
+            match canonical.ip() {
+                IpAddr::V4(v4) if is_public_v4(v4) => out.ipv4 = true,
+                IpAddr::V6(v6) if is_global_v6(v6) => out.ipv6 = true,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    pub fn from_addr_strs<'a>(addrs: impl IntoIterator<Item = &'a str>) -> Self {
+        Self::from_socket_addrs(
+            addrs
+                .into_iter()
+                .filter_map(|s| s.parse::<SocketAddr>().ok()),
+        )
+    }
+
+    pub const fn is_empty(self) -> bool {
+        !self.ipv4 && !self.ipv6
+    }
+
+    pub const fn shares_family(self, other: Self) -> bool {
+        (self.ipv4 && other.ipv4) || (self.ipv6 && other.ipv6)
+    }
+
+    /// Returns `Some` when both sides have at least one public endpoint yet share
+    /// neither public IPv4 nor global IPv6.
+    pub const fn diagnose_mismatch(self, remote: Self) -> Option<AddressFamilyMismatch> {
+        if !self.is_empty() && !remote.is_empty() && !self.shares_family(remote) {
+            Some(AddressFamilyMismatch {
+                local: self,
+                remote,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match (self.ipv4, self.ipv6) {
+            (true, true) => "ipv4+ipv6",
+            (true, false) => "ipv4",
+            (false, true) => "ipv6",
+            (false, false) => "none",
+        }
+    }
+}
+
+impl AddressFamilyMismatch {
+    pub const fn code(self) -> &'static str {
+        ERR_ADDRESS_FAMILY_MISMATCH
+    }
+
+    pub fn detail(self, local_role: &str, remote_role: &str) -> String {
+        format!(
+            "public address family mismatch ({local_role} {} only, {remote_role} {} only)",
+            self.local.label(),
+            self.remote.label(),
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DirectReachability {
     pub has_global_ipv6: bool,
@@ -61,6 +156,22 @@ pub struct DirectReachability {
 impl DirectReachability {
     pub fn from_addrs(addrs: &[SocketAddr], extra_public: &[SocketAddr]) -> Self {
         Self::from_sources(addrs, extra_public, &[])
+    }
+
+    pub const fn public_families(&self) -> PublicAddressFamilies {
+        PublicAddressFamilies {
+            ipv4: self.has_public_ipv4,
+            ipv6: self.has_global_ipv6,
+        }
+    }
+
+    pub fn diagnose_peer_addrs(
+        &self,
+        peer_direct_addrs: &[String],
+    ) -> Option<AddressFamilyMismatch> {
+        let peer =
+            PublicAddressFamilies::from_addr_strs(peer_direct_addrs.iter().map(String::as_str));
+        self.public_families().diagnose_mismatch(peer)
     }
 
     pub fn from_sources(
@@ -574,5 +685,127 @@ mod tests {
         g.record_outbound(MINECRAFT_LAN_ADDR, MINECRAFT_LAN_PORT, b"hello");
         assert!(g.is_echo(MINECRAFT_LAN_ADDR, MINECRAFT_LAN_PORT, b"hello"));
         assert!(!g.is_echo(MINECRAFT_LAN_ADDR, MINECRAFT_LAN_PORT, b"other"));
+    }
+
+    #[test]
+    fn public_address_families_filters_private_cgnat_and_canonicalizes_mapped_v6() {
+        let lan_and_cgnat = PublicAddressFamilies::from_addr_strs([
+            "127.0.0.1:51821",
+            "10.199.1.1:51821",
+            "192.168.1.18:51821",
+            "172.20.10.2:52322",
+            "100.64.12.34:52322",
+            "[fe80::1]:51821",
+            "[fd00::1]:51821",
+            "203.0.113.10:0",
+            "not-an-addr",
+        ]);
+        assert!(lan_and_cgnat.is_empty());
+        assert_eq!(lan_and_cgnat.label(), "none");
+
+        let v4_mapped = PublicAddressFamilies::from_addr_strs([
+            "[::ffff:203.0.113.10]:51821",
+            "192.168.1.18:51821",
+        ]);
+        assert_eq!(
+            v4_mapped,
+            PublicAddressFamilies {
+                ipv4: true,
+                ipv6: false
+            }
+        );
+        assert_eq!(v4_mapped.label(), "ipv4");
+
+        let v6_only =
+            PublicAddressFamilies::from_addr_strs(["[2409:8900::42]:52322", "172.20.10.2:52322"]);
+        assert_eq!(
+            v6_only,
+            PublicAddressFamilies {
+                ipv4: false,
+                ipv6: true
+            }
+        );
+        assert_eq!(v6_only.label(), "ipv6");
+
+        let dual =
+            PublicAddressFamilies::from_addr_strs(["[2409:8900::42]:52322", "203.0.113.10:51821"]);
+        assert_eq!(
+            dual,
+            PublicAddressFamilies {
+                ipv4: true,
+                ipv6: true
+            }
+        );
+        assert_eq!(dual.label(), "ipv4+ipv6");
+    }
+
+    #[test]
+    fn diagnose_mismatch_truth_table_all_16_combinations() {
+        let all = [
+            PublicAddressFamilies {
+                ipv4: false,
+                ipv6: false,
+            },
+            PublicAddressFamilies {
+                ipv4: true,
+                ipv6: false,
+            },
+            PublicAddressFamilies {
+                ipv4: false,
+                ipv6: true,
+            },
+            PublicAddressFamilies {
+                ipv4: true,
+                ipv6: true,
+            },
+        ];
+        for local in all {
+            for remote in all {
+                let got = local.diagnose_mismatch(remote);
+                let expected_mismatch = (local.ipv4 && !local.ipv6 && !remote.ipv4 && remote.ipv6)
+                    || (!local.ipv4 && local.ipv6 && remote.ipv4 && !remote.ipv6);
+                assert_eq!(
+                    got.is_some(),
+                    expected_mismatch,
+                    "local={local:?} remote={remote:?}"
+                );
+                if let Some(m) = got {
+                    assert_eq!(m.code(), ERR_ADDRESS_FAMILY_MISMATCH);
+                    assert_eq!(m.local, local);
+                    assert_eq!(m.remote, remote);
+                }
+            }
+        }
+
+        let host_v4_only = DirectReachability::from_addrs(
+            &[
+                "203.0.113.10:51821".parse().unwrap(),
+                "192.168.1.18:51821".parse().unwrap(),
+            ],
+            &[],
+        );
+        let peer_v6_only = vec![
+            "[2409:8900::42]:52322".to_string(),
+            "172.20.10.2:52322".to_string(),
+        ];
+        let mismatch = host_v4_only
+            .diagnose_peer_addrs(&peer_v6_only)
+            .expect("v4 host vs v6 peer must diagnose mismatch");
+        assert_eq!(mismatch.code(), ERR_ADDRESS_FAMILY_MISMATCH);
+        assert_eq!(
+            mismatch.detail("host", "peer"),
+            "public address family mismatch (host ipv4 only, peer ipv6 only)"
+        );
+
+        // Private-only peer must not trigger a false mismatch.
+        assert_eq!(
+            host_v4_only.diagnose_peer_addrs(&["192.168.1.40:52322".to_string()]),
+            None
+        );
+
+        // LAN-only host must not trigger mismatch (covered by lan_only banner).
+        let lan_only_host =
+            DirectReachability::from_addrs(&["192.168.1.18:51821".parse().unwrap()], &[]);
+        assert_eq!(lan_only_host.diagnose_peer_addrs(&peer_v6_only), None);
     }
 }

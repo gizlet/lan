@@ -16,6 +16,9 @@
   --warn: #8a5800;
   --warn-bg: #fff4da;
   --warn-line: #f3d48a;
+  --err: #b42336;
+  --err-bg: #fef0f2;
+  --err-line: #f5b6c0;
   --v6: #1d5fd1;
   --v6-bg: #e8f0ff;
   --gw-bg: #eceff3;
@@ -42,6 +45,9 @@
   --warn: #f3c56b;
   --warn-bg: rgba(243, 197, 107, 0.12);
   --warn-line: rgba(243, 197, 107, 0.35);
+  --err: #ff8e9c;
+  --err-bg: rgba(244, 63, 94, 0.15);
+  --err-line: rgba(244, 63, 94, 0.4);
   --v6: #8ab4ff;
   --v6-bg: rgba(77, 140, 255, 0.16);
   --gw-bg: #232d38;
@@ -194,6 +200,12 @@ body {
   margin-top: -2px;
 }
 
+.hint.err {
+  color: var(--err);
+  background: var(--err-bg);
+  border-color: var(--err-line);
+}
+
 .grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -308,6 +320,11 @@ tr.gw td {
 .path.punch {
   color: var(--warn);
   background: var(--warn-bg);
+}
+
+.path.err {
+  color: var(--err);
+  background: var(--err-bg);
 }
 
 .section {

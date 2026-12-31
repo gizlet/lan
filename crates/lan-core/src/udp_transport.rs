@@ -34,7 +34,7 @@ use crate::stun::{
 pub const UDP_TRANSPORT_ID: u64 = 0x475A_5544;
 
 const STUN_RETRANSMIT_INTERVAL: Duration = Duration::from_millis(400);
-const STUN_SECOND_FAMILY_GRACE: Duration = Duration::from_millis(300);
+const STUN_SECOND_FAMILY_GRACE: Duration = Duration::from_millis(500);
 const UDP_SOCKET_BUF_BYTES: usize = 1024 * 1024;
 
 type StunWaiters = Arc<StdMutex<HashMap<[u8; 12], oneshot::Sender<SocketAddr>>>>;
@@ -299,20 +299,41 @@ async fn probe_server(
         Ok(Ok(iter)) => select_probe_targets(iter.collect()),
         _ => return,
     };
+    probe_resolved_targets(resolved, v4, v6, waiters, deadline, results).await;
+}
 
-    for target in resolved {
-        let sock = match target {
-            SocketAddr::V4(_) => v4.clone(),
-            SocketAddr::V6(_) => match &v6 {
-                Some(s) => s.clone(),
-                None => continue,
-            },
-        };
-        if let Some(mapped) = probe_target(sock, target, &waiters, deadline).await {
+/// Probes resolved IPv4 and IPv6 STUN targets concurrently per server so a blackholed
+/// or slow IPv4 target never stalls IPv6 discovery behind IPv4 retransmission timeouts.
+async fn probe_resolved_targets(
+    resolved: Vec<SocketAddr>,
+    v4: Arc<UdpSocket>,
+    v6: Option<Arc<UdpSocket>>,
+    waiters: StunWaiters,
+    deadline: Instant,
+    results: tokio::sync::mpsc::Sender<SocketAddr>,
+) {
+    let (v4_targets, v6_targets): (Vec<SocketAddr>, Vec<SocketAddr>) =
+        resolved.into_iter().partition(SocketAddr::is_ipv4);
+    tokio::join!(
+        probe_family(Some(v4), &v4_targets, &waiters, deadline, &results),
+        probe_family(v6, &v6_targets, &waiters, deadline, &results),
+    );
+}
+
+async fn probe_family(
+    sock: Option<Arc<UdpSocket>>,
+    targets: &[SocketAddr],
+    waiters: &StunWaiters,
+    deadline: Instant,
+    results: &tokio::sync::mpsc::Sender<SocketAddr>,
+) {
+    let Some(sock) = sock else {
+        return;
+    };
+    for &target in targets {
+        if let Some(mapped) = probe_target(sock.clone(), target, waiters, deadline).await {
             let _ = results.send(mapped).await;
-            if target.is_ipv4() && v6.is_none() {
-                break;
-            }
+            break;
         }
     }
 }
@@ -745,5 +766,67 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), accept_task).await;
         legacy_client.close().await;
         server_ep.close().await;
+    }
+
+    #[tokio::test]
+    async fn probe_resolved_targets_runs_ipv6_concurrently_with_blackholed_ipv4() {
+        crate::init_crypto();
+
+        let transport = UdpPunchTransport::bind(None).unwrap();
+        let Some(v6_sock) = transport.v6.clone() else {
+            return;
+        };
+        let Ok(mock_stun_v6) = UdpSocket::bind("[::1]:0").await else {
+            return;
+        };
+        let stun_v6_addr = mock_stun_v6.local_addr().unwrap();
+
+        // Bind a silent IPv4 UDP socket that never replies to STUN packets.
+        let blackhole_v4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_v4_addr = blackhole_v4.local_addr().unwrap();
+
+        let expected_v6: SocketAddr = "[240e:390::42]:54321".parse().unwrap();
+        let stun_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            if let Ok((n, from)) = mock_stun_v6.recv_from(&mut buf).await
+                && n >= 20
+                && is_stun_packet(&buf[..n])
+            {
+                let txid: [u8; 12] = buf[8..20].try_into().unwrap();
+                let resp = crate::stun::build_binding_response(txid, expected_v6);
+                let _ = mock_stun_v6.send_to(&resp, from).await;
+            }
+        });
+
+        let ep = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .relay_mode(RelayMode::Disabled)
+            .add_custom_transport(transport.clone())
+            .bind()
+            .await
+            .unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let probe_task = tokio::spawn(probe_resolved_targets(
+            vec![blackhole_v4_addr, stun_v6_addr],
+            transport.v4.clone(),
+            Some(v6_sock),
+            transport.stun_waiters.clone(),
+            deadline,
+            tx,
+        ));
+
+        // Must complete well before sequential IPv4 timeouts (3 * 400ms = 1200ms)
+        // would even start probing IPv6, with headroom for loaded CI runners.
+        let got = tokio::time::timeout(Duration::from_millis(800), rx.recv())
+            .await
+            .expect("IPv6 STUN probe must not be blocked behind blackholed IPv4 target");
+        assert_eq!(got, Some(expected_v6));
+
+        probe_task.abort();
+        let _ = stun_task.await;
+        drop(blackhole_v4);
+        ep.close().await;
     }
 }

@@ -46,6 +46,14 @@ function peerMemberLabel(p: DiscoveredPeer): string {
   return p.name || p.user_id;
 }
 
+function discoveredPeerState(dp: DiscoveredPeer, t: Strings): { text: string; kind: string } {
+  if (dp.connected) return { text: t.stateConnected, kind: "lan" };
+  if (dp.diagnostic_code === "address_family_mismatch") {
+    return { text: t.stateFamilyMismatch, kind: "err" };
+  }
+  return { text: t.statePunching, kind: "punch" };
+}
+
 export function App() {
   const [lang, setLang] = useState<Lang>(() => initialLang(location.search, navigator.languages ?? [navigator.language]));
   const [status, setStatus] = useState<HostStatus | null>(null);
@@ -86,6 +94,15 @@ export function App() {
 
   const running = status?.state === "running" && !down;
   const endedText = status?.state === "ended" ? (t.ended[status.ended ?? ""] ?? t.endedOther) : null;
+  const hasFamilyMismatch =
+    running &&
+    discoveredPeers.some((dp) => !dp.connected && dp.diagnostic_code === "address_family_mismatch");
+  const familyMismatchHint =
+    hasFamilyMismatch && status
+      ? status.reachability.has_global_ipv6 && !status.reachability.has_public_ipv4
+        ? t.familyMismatchHostV6Hint(status.udp_port)
+        : t.familyMismatchHostV4Hint(status.udp_port)
+      : null;
 
   return (
     <div className="page">
@@ -139,6 +156,11 @@ export function App() {
             </section>
 
             {status.reachability.lan_only && running && <p className="hint">{t.lanOnlyHint(status.udp_port)}</p>}
+            {familyMismatchHint && (
+              <p className="hint err" role="alert">
+                {familyMismatchHint}
+              </p>
+            )}
 
             <div className="table-wrap">
               <table>
@@ -210,22 +232,25 @@ export function App() {
                     </tr>
                   </thead>
                   <tbody>
-                    {discoveredPeers.map((dp) => (
-                      <tr key={dp.endpoint_id}>
-                        <td>
-                          <b>{peerMemberLabel(dp)}</b>
-                          {dp.handle && dp.name && dp.name !== dp.handle && <span className="muted"> · {dp.name}</span>}
-                        </td>
-                        <td className="mono muted">{dp.client || "—"}</td>
-                        <td className="mono wrap">{dp.direct_addrs.join(" · ") || "—"}</td>
-                        <td>
-                          <span className={`path ${dp.connected ? "lan" : "punch"}`}>
-                            {dp.connected ? t.stateConnected : t.statePunching}
-                          </span>
-                        </td>
-                        <td className="mono muted">{formatSeen(dp.seen_at)}</td>
-                      </tr>
-                    ))}
+                    {discoveredPeers.map((dp) => {
+                      const st = discoveredPeerState(dp, t);
+                      return (
+                        <tr key={dp.endpoint_id}>
+                          <td>
+                            <b>{peerMemberLabel(dp)}</b>
+                            {dp.handle && dp.name && dp.name !== dp.handle && (
+                              <span className="muted"> · {dp.name}</span>
+                            )}
+                          </td>
+                          <td className="mono muted">{dp.client || "—"}</td>
+                          <td className="mono wrap">{dp.direct_addrs.join(" · ") || "—"}</td>
+                          <td>
+                            <span className={`path ${st.kind}`}>{st.text}</span>
+                          </td>
+                          <td className="mono muted">{formatSeen(dp.seen_at)}</td>
+                        </tr>
+                      );
+                    })}
                     {discoveredPeers.length === 0 && (
                       <tr>
                         <td colSpan={5} className="none">
